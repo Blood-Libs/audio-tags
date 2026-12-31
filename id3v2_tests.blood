@@ -1,0 +1,373 @@
+/// Comprehensive tests for ID3v2.2 / v2.3 / v2.4 parsing, encodings, unsynchronisation,
+/// all structured frame types (text, TXXX, COMM, USLT, WXXX, W*, APIC/PIC, POPM, PRIV, UFID, CHAP, CTOC),
+/// TCON genre parsing, round-trip encoding, and malformed/DoS protection.
+namespace audio_tags
+
+test "encoding: synchsafe u32 round-trip and strict validation" {
+    assert encode_synchsafe_u32(0u32)? == 0u32
+    assert encode_synchsafe_u32(127u32)? == 127u32
+    assert encode_synchsafe_u32(128u32)? == 0x0100u32
+    assert encode_synchsafe_u32(0x0fff_ffffu32)? == 0x7f7f_7f7fu32
+    assert decode_synchsafe_u32(0x7f7f_7f7fu32) == 0x0fff_ffffu32
+    assert decode_synchsafe_u32(0x0000_0201u32) == 257u32
+
+    let over: Result<u32, TagError> = try encode_synchsafe_u32(0x1000_0000u32)
+    assert over == .Err(.InvalidInput)
+
+    let bad_msb: Result<u32, TagError> = try read_synchsafe_u32([0x00u8, 0x80u8, 0x00u8, 0x01u8], 0u64)
+    assert bad_msb == .Err(.InvalidSynchsafe { at: 0u64 })
+}
+
+test "encoding: unsynchronisation round-trip including JPEG markers" {
+    let raw: [u8; 9] = [66u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 66u8]
+    let enc: Vec<u8> = encode_unsync(raw)
+    assert has_unsync_sequences(enc.view_of())
+    let dec: Vec<u8> = decode_unsync(enc.view_of())
+    assert dec.view_of() == raw
+
+    let jpeg: [u8; 16] = [
+        0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8,
+        0x49u8, 0x46u8, 0x00u8, 0x01u8, 0x01u8, 0x02u8, 0x00u8, 0x76u8,
+    ]
+    let j_enc: Vec<u8> = encode_unsync(jpeg)
+    // 0xFF 0xE0 must have 0x00 inserted between them
+    assert j_enc.len() == 17u64
+    let j_dec: Vec<u8> = decode_unsync(j_enc.view_of())
+    assert j_dec.view_of() == jpeg
+
+    // Clean buffer reports false for has_unsync_sequences
+    let clean: [u8; 5] = [1u8, 2u8, 0xffu8, 0x01u8, 0u8]
+    assert !has_unsync_sequences(clean)
+}
+
+test "encoding: Latin-1, UTF-8, UTF-16 LE/BE BOM, UTF-16BE, and astral surrogate pairs" {
+    // Latin-1 pure ASCII fast path and extended bytes
+    assert decode_latin1("Hello World") == "Hello World"
+    let lat_ext: [u8; 5] = [0x43u8, 0x61u8, 0x66u8, 0xe9u8, 0xfeu8] // "Caféþ"
+    assert decode_latin1(lat_ext) == "Caféþ"
+
+    // UTF-16 LE with BOM, UTF-16 BE with BOM, UTF-16BE without BOM, including emoji (surrogate pair)
+    let sample: str = "Música 日本語 🎧!"
+    let u16_le: Vec<u8> = encode_text(.Utf16, sample)
+    assert u16_le[0u64] == 0xffu8 && u16_le[1u64] == 0xfeu8
+    assert decode_text(.Utf16, u16_le.view_of())? == sample
+
+    let u16_be_raw: Vec<u8> = encode_text(.Utf16Be, sample)
+    assert decode_text(.Utf16Be, u16_be_raw.view_of())? == sample
+
+    let u16_be_bom: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + u16_be_raw.len())
+    u16_be_bom.push_byte(0xfeu8)
+    u16_be_bom.push_byte(0xffu8)
+    u16_be_bom.push_bytes(u16_be_raw.view_of())
+    assert decode_text(.Utf16, u16_be_bom.view_of())? == sample
+
+    // Short ASCII UTF-16 LE fast path (<= 23 units, stack SSO)
+    let ascii_u16: Vec<u8> = encode_text(.Utf16, "Short Title")
+    assert decode_text(.Utf16, ascii_u16.view_of())? == "Short Title"
+
+    // Unpaired high surrogate fails cleanly
+    let bad_hi: [u8; 4] = [0xffu8, 0xfeu8, 0x00u8, 0xd8u8]
+    let r_hi: Result<str, TagError> = try decode_text(.Utf16, bad_hi)
+    assert r_hi.is_err()
+
+    // Unpaired low surrogate fails cleanly
+    let bad_lo: [u8; 4] = [0xffu8, 0xfeu8, 0x00u8, 0xdcu8]
+    let r_lo: Result<str, TagError> = try decode_text(.Utf16, bad_lo)
+    assert r_lo.is_err()
+
+    // Invalid UTF-8 fails cleanly
+    let bad_u8: [u8; 2] = [0xffu8, 0xfeu8]
+    let r_u8: Result<str, TagError> = try decode_text(.Utf8, bad_u8)
+    assert r_u8.is_err()
+}
+
+test "id3v2: TCON genre reference parser" {
+    assert parse_tcon("Synthwave") == "Synthwave"
+    assert parse_tcon("(0)") == "Blues"
+    assert parse_tcon("(31)") == "Trance"
+    assert parse_tcon("(28)(31)") == "Vocal Trance"
+    assert parse_tcon("(28)Trance") == "Vocal Trance"
+    assert parse_tcon("(RX)") == "Remix"
+    assert parse_tcon("(CR)") == "Cover"
+    assert parse_tcon("((Foo)") == "(Foo)"
+    assert parse_tcon("(31)((or is it?)") == "Trance (or is it?)"
+    assert parse_tcon("(191)") == "Psybient"
+    assert parse_tcon("(lol)") == "(lol)"
+}
+
+test "id3v2: full v2.4 encode and decode round-trip with all structured frames" {
+    let tag: Id3v2Tag = Id3v2Tag.new(.V24)
+    tag.set_text("TIT2", "Starlight Horizon")
+    tag.set_text("TPE1", "Nova Pulse\u{0}Astra")
+    tag.set_text("TALB", "Neon Dreams")
+    tag.set_text("TPE2", "Nova Collective")
+    tag.set_text("TRCK", "3/12")
+    tag.set_text("TPOS", "1/2")
+    tag.set_text("TCON", "(147)Retrowave")
+    tag.set_text("TDRC", "2026-08-15")
+    tag.set_text("TBPM", "124")
+    tag.set_text("TSSE", "BloodAudio 0.1")
+
+    tag.push_frame(Frame.with_content("TXXX", .ExtendedText(ExtendedText {
+        description: "REPLAYGAIN_TRACK_GAIN",
+        value: "-6.42 dB",
+    })))
+    tag.push_frame(Frame.with_content("COMM", .Comment(Comment {
+        lang: "eng",
+        description: "Notes",
+        text: "Mastered at 96kHz/24-bit",
+    })))
+    tag.push_frame(Frame.with_content("USLT", .Lyrics(Lyrics {
+        lang: "por",
+        description: "Letra",
+        text: "Brilha o céu de São Paulo\nSob a luz do néon",
+    })))
+    tag.push_frame(Frame.with_content("WXXX", .ExtendedLink(ExtendedLink {
+        description: "Bandcamp",
+        link: "https://example.org/nova",
+    })))
+    tag.push_frame(Frame.with_content("WOAR", .Link("https://example.org/artist")))
+    tag.push_frame(Frame.with_content("POPM", .Popularimeter(Popularimeter {
+        email: "listener@example.org",
+        rating: 224u8,
+        play_count: 1337u64,
+    })))
+    let img: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8]
+    tag.push_frame(Frame.with_content("APIC", .Picture(Picture {
+        mime_type: "image/jpeg",
+        picture_type: .CoverFront,
+        description: "Front Cover",
+        data: move img,
+    })))
+    tag.push_frame(Frame.with_content("PRIV", .Private(PrivateFrame {
+        owner: "com.example.meta",
+        data: [1u8, 2u8, 3u8, 4u8],
+    })))
+    tag.push_frame(Frame.with_content("UFID", .UniqueFileId(UniqueFileId {
+        owner: "http://musicbrainz.org",
+        identifier: [0x39u8, 0x30u8, 0x31u8],
+    })))
+
+    // Chapter with nested TIT2 frame and CTOC
+    let ch_frames: Vec<Frame> = Vec.new<Frame>()
+    ch_frames.push(Frame.text("TIT2", "Chapter 1: Intro"))
+    tag.push_frame(Frame.with_content("CHAP", .Chapter(Chapter {
+        element_id: "ch1",
+        start_time: 0u32,
+        end_time: 45_000u32,
+        start_offset: 0xffff_ffffu32,
+        end_offset: 0xffff_ffffu32,
+        frames: move ch_frames,
+    })))
+    let toc_frames: Vec<Frame> = Vec.new<Frame>()
+    toc_frames.push(Frame.text("TIT2", "Table of Contents"))
+    tag.push_frame(Frame.with_content("CTOC", .TableOfContents(TableOfContents {
+        element_id: "toc",
+        top_level: true,
+        ordered: true,
+        elements: ["ch1"],
+        frames: move toc_frames,
+    })))
+
+    let opts: Id3v2EncodeOptions = Id3v2EncodeOptions {
+        version: .V24,
+        encoding: .Utf8,
+        unsynchronisation: true,
+        padding: 32u64,
+    }
+    let encoded: Vec<u8> = encode_id3v2_with_options(tag, opts)?
+    assert has_id3v2(encoded.view_of())
+
+    let decoded: Id3v2Tag = parse_id3v2(encoded.view_of())?
+    assert decoded.version == .V24
+    assert decoded.header.flags.unsynchronisation
+    assert decoded.title() == .Some("Starlight Horizon")
+    assert decoded.artist() == .Some("Nova Pulse\u{0}Astra")
+    assert decoded.artists() == .Some(["Nova Pulse", "Astra"])
+    assert decoded.album() == .Some("Neon Dreams")
+    assert decoded.album_artist() == .Some("Nova Collective")
+    assert decoded.track() == .Some(3u32)
+    assert decoded.total_tracks() == .Some(12u32)
+    assert decoded.disc() == .Some(1u32)
+    assert decoded.total_discs() == .Some(2u32)
+    assert decoded.genre() == .Some("(147)Retrowave")
+    assert decoded.genre_parsed() == .Some("SynthPop Retrowave")
+    assert decoded.date_recorded() == .Some("2026-08-15")
+    assert decoded.year() == .Some(2026i32)
+    assert decoded.bpm() == .Some(124u32)
+    assert decoded.encoder() == .Some("BloodAudio 0.1")
+
+    let ets: Vec<ExtendedText> = decoded.extended_texts()
+    assert ets.len() == 1u64
+    assert ets[0u64].description == "REPLAYGAIN_TRACK_GAIN"
+    assert ets[0u64].value == "-6.42 dB"
+
+    let comms: Vec<Comment> = decoded.comments()
+    assert comms.len() == 1u64
+    assert comms[0u64].lang == "eng"
+    assert comms[0u64].text == "Mastered at 96kHz/24-bit"
+
+    let lyr: Vec<Lyrics> = decoded.lyrics()
+    assert lyr.len() == 1u64
+    assert lyr[0u64].lang == "por"
+    assert lyr[0u64].text == "Brilha o céu de São Paulo\nSob a luz do néon"
+
+    let links: Vec<ExtendedLink> = decoded.extended_links()
+    assert links.len() == 1u64
+    assert links[0u64].link == "https://example.org/nova"
+
+    let pops: Vec<Popularimeter> = decoded.popularimeters()
+    assert pops.len() == 1u64
+    assert pops[0u64].email == "listener@example.org"
+    assert pops[0u64].rating == 224u8
+    assert pops[0u64].play_count == 1337u64
+
+    let pics: Vec<Picture> = decoded.pictures()
+    assert pics.len() == 1u64
+    assert pics[0u64].mime_type == "image/jpeg"
+    assert pics[0u64].picture_type == .CoverFront
+    assert pics[0u64].description == "Front Cover"
+    assert pics[0u64].data.len() == 8u64
+    assert pics[0u64].data[0u64] == 0xffu8 && pics[0u64].data[3u64] == 0xe0u8
+
+    // Verify CHAP and CTOC decoded cleanly
+    let .Some(ch_frame) = decoded.get("CHAP") else { assert false; return () }
+    if ch_frame.content is .Chapter(ch) {
+        assert ch.element_id == "ch1"
+        assert ch.end_time == 45_000u32
+        assert ch.frames.len() == 1u64
+    } else {
+        assert false
+    }
+    let .Some(toc_frame) = decoded.get("CTOC") else { assert false; return () }
+    if toc_frame.content is .TableOfContents(tc) {
+        assert tc.element_id == "toc"
+        assert tc.top_level && tc.ordered
+        assert tc.elements.len() == 1u64
+        assert tc.elements[0u64] == "ch1"
+    } else {
+        assert false
+    }
+}
+
+test "id3v2: v2.3 UTF-16 + tag-level unsynchronisation + slash-multi TPE1 round-trip" {
+    let tag: Id3v2Tag = Id3v2Tag.new(.V23)
+    tag.set_text("TIT2", "Café Aurora")
+    tag.set_text("TPE1", "Daft Punk\u{0}Pharrell")
+    tag.set_text("TYER", "2013")
+    tag.set_text("TRCK", "8/13")
+    let raw_jpg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe1u8, 0xffu8, 0x00u8, 0x42u8]
+    tag.push_frame(Frame.with_content("APIC", .Picture(Picture {
+        mime_type: "image/jpeg",
+        picture_type: .CoverFront,
+        description: "Capa",
+        data: move raw_jpg,
+    })))
+
+    let opts: Id3v2EncodeOptions = Id3v2EncodeOptions {
+        version: .V23,
+        encoding: .Utf16,
+        unsynchronisation: true,
+        padding: 16u64,
+    }
+    let enc: Vec<u8> = encode_id3v2_with_options(tag, opts)?
+    let dec: Id3v2Tag = parse_id3v2(enc.view_of())?
+    assert dec.version == .V23
+    assert dec.title() == .Some("Café Aurora")
+    assert dec.artists() == .Some(["Daft Punk", "Pharrell"])
+    assert dec.year() == .Some(2013i32)
+    assert dec.track() == .Some(8u32)
+    assert dec.total_tracks() == .Some(13u32)
+    let pics: Vec<Picture> = dec.pictures()
+    assert pics.len() == 1u64
+    assert pics[0u64].data.view_of() == [0xffu8, 0xd8u8, 0xffu8, 0xe1u8, 0xffu8, 0x00u8, 0x42u8]
+}
+
+test "id3v2: v2.2 3-char frame ID mapping (TT2/TP1/TAL/TRK/TCO/TYE/PIC/COM)" {
+    let tag: Id3v2Tag = Id3v2Tag.new(.V22)
+    tag.set_text("TT2", "Retro Track")
+    tag.set_text("TP1", "Chip Artist")
+    tag.set_text("TAL", "8-Bit Classics")
+    tag.set_text("TRK", "2/9")
+    tag.set_text("TCO", "(52)")
+    tag.set_text("TYE", "1998")
+    tag.push_frame(Frame.with_content("COM", .Comment(Comment {
+        lang: "eng",
+        description: "",
+        text: "Encoded in 1998",
+    })))
+    tag.push_frame(Frame.with_content("PIC", .Picture(Picture {
+        mime_type: "image/png",
+        picture_type: .Icon,
+        description: "Icon",
+        data: [0x89u8, 0x50u8, 0x4eu8, 0x47u8],
+    })))
+
+    let enc: Vec<u8> = encode_id3v2(tag, .V22)?
+    assert enc[3u64] == 2u8
+    let dec: Id3v2Tag = parse_id3v2(enc.view_of())?
+    assert dec.version == .V22
+    assert dec.title() == .Some("Retro Track")
+    assert dec.artist() == .Some("Chip Artist")
+    assert dec.album() == .Some("8-Bit Classics")
+    assert dec.track() == .Some(2u32)
+    assert dec.total_tracks() == .Some(9u32)
+    assert dec.genre_parsed() == .Some("Electronic")
+    assert dec.year() == .Some(1998i32)
+    let pics: Vec<Picture> = dec.pictures()
+    assert pics.len() == 1u64
+    assert pics[0u64].mime_type == "image/png"
+    assert pics[0u64].picture_type == .Icon
+}
+
+test "id3v2: extended header (v2.4), footer (3DI), and anti-DoS limits" {
+    // Build a minimal ID3v2.4 tag with extended header (6 bytes) + TIT2 + 10-byte 3DI footer
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    // Extended header (6 bytes synchsafe size = 6, 1 flag byte = 0, flags = 0)
+    body.push_u32_be(6u32)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    // TIT2 frame: "Hi" in UTF-8 (payload = [3, 'H', 'i'], size = 3)
+    body.push_str("TIT2")
+    body.push_u32_be(3u32)
+    body.push_u16_be(0u16)
+    body.push_byte(3u8)
+    body.push_str("Hi")
+
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64 + body.len())
+    full.push_str("ID3")
+    full.push_byte(4u8)
+    full.push_byte(0u8)
+    full.push_byte(0x50u8) // extended header (0x40) + footer (0x10)
+    full.push_u32_be(encode_synchsafe_u32(body.len().to_u32())?)
+    full.push_bytes(body.view_of())
+    // 10-byte 3DI footer
+    full.push_str("3DI")
+    full.push_byte(4u8)
+    full.push_byte(0u8)
+    full.push_byte(0x50u8)
+    full.push_u32_be(encode_synchsafe_u32(body.len().to_u32())?)
+
+    let parsed: Id3v2Tag = parse_id3v2(full.view_of())?
+    assert parsed.header.flags.extended_header
+    assert parsed.header.flags.footer
+    assert parsed.header.ext_header_size == 6u32
+    assert parsed.total_bytes == full.len()
+    assert parsed.title() == .Some("Hi")
+
+    // Anti-DoS max_tag_bytes rejection
+    let tight: ParseLimits = ParseLimits {
+        max_tag_bytes: 8u64,
+        ..ParseLimits.default()
+    }
+    let r_lim: Result<Id3v2Tag, TagError> = try parse_id3v2_with_limits(full.view_of(), tight)
+    assert r_lim == .Err(.LimitExceeded { limit: 8u64 })
+
+    // Corrupted / truncated inputs fail gracefully
+    let r_empty: Result<Id3v2Tag, TagError> = try parse_id3v2([])
+    assert r_empty == .Err(.NoTag)
+    let r_ver: Result<Id3v2Tag, TagError> = try parse_id3v2([0x49u8, 0x44u8, 0x33u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert r_ver == .Err(.UnsupportedVersion { major: 5u8, minor: 0u8 })
+    let r_trunc: Result<Id3v2Tag, TagError> = try parse_id3v2([0x49u8, 0x44u8, 0x33u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 50u8])
+    assert r_trunc.is_err()
+}

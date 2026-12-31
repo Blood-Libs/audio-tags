@@ -1,0 +1,11 @@
+/// Pure Blood audio metadata parser and writer:
+/// ID3v1/v1.1/v1+, ID3v2.2/v2.3/v2.4 (synchsafe, unsynchronisation, Latin-1/UTF-16/UTF-16BE/UTF-8,
+/// text/TXXX/COMM/USLT/WXXX/APIC/POPM/PRIV/UFID/CHAP/CTOC), Vorbis Comments & FLAC metadata blocks,
+/// Ogg Opus/Vorbis headers, MP4/M4A iTunes `ilst` atoms, APEv2, and unified auto-detecting API.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "audio_tags"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,1782 @@
+/// ID3v2.2, ID3v2.3, and ID3v2.4 zero-copy parser and complete encoder.
+namespace audio_tags
+
+/// ID3v2 major specification version.
+@derive(Copy, Eq, Show)
+pub enum Id3v2Version {
+    /// ID3v2.2 (3-character frame IDs, 24-bit frame sizes).
+    V22,
+    /// ID3v2.3 (4-character frame IDs, 32-bit big-endian frame sizes, tag-level unsync).
+    V23,
+    /// ID3v2.4 (4-character frame IDs, 28-bit synchsafe frame sizes, per-frame unsync, UTF-8).
+    V24,
+}
+
+/// Return the minor version number (`2`, `3`, or `4`).
+@inline
+pub fn Id3v2Version.minor(v: Id3v2Version) -> u8 {
+    match v {
+        .V22 => 2u8,
+        .V23 => 3u8,
+        .V24 => 4u8,
+    }
+}
+
+/// Parsed 10-byte ID3v2 header flags.
+@derive(Copy, Eq, Show)
+pub struct Id3v2Flags {
+    pub unsynchronisation: bool,
+    pub extended_header: bool,
+    pub experimental: bool,
+    pub footer: bool,
+    pub compression_v22: bool,
+}
+
+/// Parsed ID3v2 tag header metadata.
+@derive(Copy, Eq, Show)
+pub struct Id3v2Header {
+    pub version: Id3v2Version,
+    pub revision: u8,
+    pub flags: Id3v2Flags,
+    pub tag_size: u32,
+    pub ext_header_size: u32,
+}
+
+/// Standard ID3v2 `APIC`/`PIC` and FLAC `METADATA_BLOCK_PICTURE` picture type (`0..=20` or undefined).
+@derive(Copy, Eq, Show)
+pub enum PictureType {
+    Other,
+    Icon,
+    OtherIcon,
+    CoverFront,
+    CoverBack,
+    Leaflet,
+    Media,
+    LeadArtist,
+    Artist,
+    Conductor,
+    Band,
+    Composer,
+    Lyricist,
+    RecordingLocation,
+    DuringRecording,
+    DuringPerformance,
+    ScreenCapture,
+    BrightFish,
+    Illustration,
+    BandLogo,
+    PublisherLogo,
+    Undefined(u8),
+}
+
+/// Decode a picture type byte (`0..=20`, or `Undefined(b)`).
+@inline
+pub fn PictureType.from_u8(b: u8) -> PictureType {
+    match b {
+        0u8 => .Other,
+        1u8 => .Icon,
+        2u8 => .OtherIcon,
+        3u8 => .CoverFront,
+        4u8 => .CoverBack,
+        5u8 => .Leaflet,
+        6u8 => .Media,
+        7u8 => .LeadArtist,
+        8u8 => .Artist,
+        9u8 => .Conductor,
+        10u8 => .Band,
+        11u8 => .Composer,
+        12u8 => .Lyricist,
+        13u8 => .RecordingLocation,
+        14u8 => .DuringRecording,
+        15u8 => .DuringPerformance,
+        16u8 => .ScreenCapture,
+        17u8 => .BrightFish,
+        18u8 => .Illustration,
+        19u8 => .BandLogo,
+        20u8 => .PublisherLogo,
+        _ => .Undefined(b),
+    }
+}
+
+/// Encode a [[PictureType]] back to its numeric byte value.
+@inline
+pub fn PictureType.to_u8(pt: PictureType) -> u8 {
+    match pt {
+        .Other => 0u8,
+        .Icon => 1u8,
+        .OtherIcon => 2u8,
+        .CoverFront => 3u8,
+        .CoverBack => 4u8,
+        .Leaflet => 5u8,
+        .Media => 6u8,
+        .LeadArtist => 7u8,
+        .Artist => 8u8,
+        .Conductor => 9u8,
+        .Band => 10u8,
+        .Composer => 11u8,
+        .Lyricist => 12u8,
+        .RecordingLocation => 13u8,
+        .DuringRecording => 14u8,
+        .DuringPerformance => 15u8,
+        .ScreenCapture => 16u8,
+        .BrightFish => 17u8,
+        .Illustration => 18u8,
+        .BandLogo => 19u8,
+        .PublisherLogo => 20u8,
+        .Undefined(b) => b,
+    }
+}
+
+/// User-defined text information frame (`TXXX` / `TXX`).
+@derive(Eq, Show)
+pub struct ExtendedText {
+    pub description: str,
+    pub value: str,
+}
+
+/// User-defined URL link frame (`WXXX` / `WXX`).
+@derive(Eq, Show)
+pub struct ExtendedLink {
+    pub description: str,
+    pub link: str,
+}
+
+/// Comment frame (`COMM` / `COM`).
+@derive(Eq, Show)
+pub struct Comment {
+    pub lang: str,
+    pub description: str,
+    pub text: str,
+}
+
+/// Unsynchronised lyrics / text transcription frame (`USLT` / `ULT`).
+@derive(Eq, Show)
+pub struct Lyrics {
+    pub lang: str,
+    pub description: str,
+    pub text: str,
+}
+
+/// Attached picture frame (`APIC` / `PIC`).
+@derive(Eq, Show)
+pub struct Picture {
+    pub mime_type: str,
+    pub picture_type: PictureType,
+    pub description: str,
+    pub data: Vec<u8>,
+}
+
+/// Popularimeter frame (`POPM` / `POP`).
+@derive(Eq, Show)
+pub struct Popularimeter {
+    pub email: str,
+    pub rating: u8,
+    pub play_count: u64,
+}
+
+/// Private frame (`PRIV`).
+@derive(Eq, Show)
+pub struct PrivateFrame {
+    pub owner: str,
+    pub data: Vec<u8>,
+}
+
+/// Unique file identifier frame (`UFID` / `UFI`).
+@derive(Eq, Show)
+pub struct UniqueFileId {
+    pub owner: str,
+    pub identifier: Vec<u8>,
+}
+
+/// Chapter frame (`CHAP`) with embedded sub-frames.
+@derive(Eq, Show)
+pub struct Chapter {
+    pub element_id: str,
+    pub start_time: u32,
+    pub end_time: u32,
+    pub start_offset: u32,
+    pub end_offset: u32,
+    pub frames: Vec<Frame>,
+}
+
+/// Table of contents frame (`CTOC`) with child element IDs and embedded sub-frames.
+@derive(Eq, Show)
+pub struct TableOfContents {
+    pub element_id: str,
+    pub top_level: bool,
+    pub ordered: bool,
+    pub elements: Vec<str>,
+    pub frames: Vec<Frame>,
+}
+
+/// Decoded payload of an ID3v2 frame.
+@derive(Eq, Show)
+pub enum FrameContent {
+    Text(str),
+    ExtendedText(ExtendedText),
+    Link(str),
+    ExtendedLink(ExtendedLink),
+    Comment(Comment),
+    Lyrics(Lyrics),
+    Picture(Picture),
+    Popularimeter(Popularimeter),
+    Private(PrivateFrame),
+    UniqueFileId(UniqueFileId),
+    Chapter(Chapter),
+    TableOfContents(TableOfContents),
+    Unknown(Vec<u8>),
+}
+
+/// An ID3v2 frame with normalized ID (4-char for mapped v2.2 IDs), flags, and decoded content.
+@derive(Eq, Show)
+pub struct Frame {
+    pub id: str,
+    pub content: FrameContent,
+    pub encoding: Option<TextEncoding>,
+    pub tag_alter_preservation: bool,
+    pub file_alter_preservation: bool,
+    pub read_only: bool,
+}
+
+/// Construct a text frame.
+pub fn Frame.text(id: str, text: str) -> Frame {
+    Frame {
+        id: normalize_frame_id(id),
+        content: .Text(text.clone()),
+        encoding: .None,
+        tag_alter_preservation: false,
+        file_alter_preservation: false,
+        read_only: false,
+    }
+}
+
+/// Construct a frame with arbitrary [[FrameContent]].
+pub fn Frame.with_content(id: str, move content: FrameContent) -> Frame {
+    Frame {
+        id: normalize_frame_id(id),
+        content: move content,
+        encoding: .None,
+        tag_alter_preservation: false,
+        file_alter_preservation: false,
+        read_only: false,
+    }
+}
+
+/// Extract text values split on NUL (`\0`) for multi-valued ID3v2.4 text frames.
+pub fn FrameContent.text_values(c: FrameContent) -> Option<Vec<str>> {
+    match c {
+        .Text(s) => .Some(split_nul(s)),
+        _ => .None,
+    }
+}
+
+/// Parsed ID3v2 tag containing header metadata, version, and all decoded frames.
+@derive(Eq, Show)
+pub struct Id3v2Tag {
+    pub version: Id3v2Version,
+    pub header: Id3v2Header,
+    pub frames: Vec<Frame>,
+    pub total_bytes: u64,
+}
+
+/// Options controlling ID3v2 tag serialization in [[encode_id3v2_with_options]].
+@derive(Copy, Eq, Show)
+pub struct Id3v2EncodeOptions {
+    pub version: Id3v2Version,
+    pub encoding: TextEncoding,
+    pub unsynchronisation: bool,
+    pub padding: u64,
+}
+
+/// Default encoding options for a target [[Id3v2Version]] (`UTF-8` for v2.4, `UTF-16` for v2.2/v2.3).
+pub fn Id3v2EncodeOptions.for_version(version: Id3v2Version) -> Id3v2EncodeOptions {
+    let enc: TextEncoding = match version {
+        .V24 => .Utf8,
+        .V22 | .V23 => .Utf16,
+    }
+    Id3v2EncodeOptions {
+        version,
+        encoding: enc,
+        unsynchronisation: false,
+        padding: 0u64,
+    }
+}
+
+/// Construct an empty [[Id3v2Tag]] targeting `version`.
+pub fn Id3v2Tag.new(version: Id3v2Version) -> Id3v2Tag {
+    Id3v2Tag {
+        version,
+        header: Id3v2Header {
+            version,
+            revision: 0u8,
+            flags: Id3v2Flags {
+                unsynchronisation: false,
+                extended_header: false,
+                experimental: false,
+                footer: false,
+                compression_v22: false,
+            },
+            tag_size: 0u32,
+            ext_header_size: 0u32,
+        },
+        frames: Vec.new<Frame>(),
+        total_bytes: 10u64,
+    }
+}
+
+/// Append a frame to `tag`.
+pub fn Id3v2Tag.push_frame(mut tag: Id3v2Tag, move frame: Frame) {
+    tag.frames.push(move frame)
+}
+
+/// Add or replace a simple text frame with `id` (`TIT2`, `TPE1`, etc.).
+pub fn Id3v2Tag.set_text(mut tag: Id3v2Tag, id: str, text: str) {
+    let canon: str = normalize_frame_id(id)
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) && f.id == canon {
+            tag.frames[i] = Frame.text(canon, text)
+            return ()
+        }
+    }
+    tag.frames.push(Frame.text(canon, text))
+}
+
+/// Return a view of the first frame matching `id` (accepts both 3-char v2.2 and 4-char v2.3/v2.4 IDs).
+pub fn Id3v2Tag.get(tag: Id3v2Tag, id: str) -> Option<view Frame> {
+    let canon: str = if id.len() == 3u64 { normalize_frame_id(id) } else { id.clone() }
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) && f.id == canon {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// Return a zero-copy view of the first `Text` frame matching `id`.
+pub fn Id3v2Tag.text_view_for_id(tag: Id3v2Tag, id: str) -> Option<view str> {
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) && f.id == id {
+            if f.content is .Text(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+/// Return the raw text string of the first `Text` frame matching `id`.
+pub fn Id3v2Tag.text_for_id(tag: Id3v2Tag, id: str) -> Option<str> {
+    match tag.text_view_for_id(id) {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Zero-copy view of track title (`TIT2` / `TT2`).
+pub fn Id3v2Tag.title_view(tag: Id3v2Tag) -> Option<view str> {
+    tag.text_view_for_id("TIT2")
+}
+
+/// Zero-copy view of lead artist (`TPE1` / `TP1`).
+pub fn Id3v2Tag.artist_view(tag: Id3v2Tag) -> Option<view str> {
+    tag.text_view_for_id("TPE1")
+}
+
+/// Zero-copy view of album title (`TALB` / `TAL`).
+pub fn Id3v2Tag.album_view(tag: Id3v2Tag) -> Option<view str> {
+    tag.text_view_for_id("TALB")
+}
+
+/// Zero-copy view of raw genre text (`TCON` / `TCO`).
+pub fn Id3v2Tag.genre_view(tag: Id3v2Tag) -> Option<view str> {
+    tag.text_view_for_id("TCON")
+}
+
+/// Track title (`TIT2` / `TT2`).
+pub fn Id3v2Tag.title(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TIT2")
+}
+
+/// Lead artist (`TPE1` / `TP1`).
+pub fn Id3v2Tag.artist(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TPE1")
+}
+
+/// Multi-valued artists (`TPE1` split on `\0`).
+pub fn Id3v2Tag.artists(tag: Id3v2Tag) -> Option<Vec<str>> {
+    match tag.text_for_id("TPE1") {
+        .Some(s) => .Some(split_nul(s)),
+        .None => .None,
+    }
+}
+
+/// Album title (`TALB` / `TAL`).
+pub fn Id3v2Tag.album(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TALB")
+}
+
+/// Album artist / band (`TPE2` / `TP2`).
+pub fn Id3v2Tag.album_artist(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TPE2")
+}
+
+/// Composer (`TCOM` / `TCM`).
+pub fn Id3v2Tag.composer(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TCOM")
+}
+
+/// Publisher (`TPUB` / `TPB`).
+pub fn Id3v2Tag.publisher(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TPUB")
+}
+
+/// Encoder / software (`TSSE` or `TENC`).
+pub fn Id3v2Tag.encoder(tag: Id3v2Tag) -> Option<str> {
+    match tag.text_for_id("TSSE") {
+        .Some(s) => .Some(s),
+        .None => tag.text_for_id("TENC"),
+    }
+}
+
+/// Raw recording time string (`TDRC`).
+pub fn Id3v2Tag.date_recorded(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TDRC")
+}
+
+/// Release year from `TYER` (or leading 4 digits of `TDRC` when `TYER` is absent).
+pub fn Id3v2Tag.year(tag: Id3v2Tag) -> Option<i32> {
+    if tag.text_view_for_id("TYER") is .Some(y) {
+        if parse_signed_i32(y) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if tag.text_view_for_id("TDRC") is .Some(dt) {
+        return parse_leading_year(dt)
+    }
+    .None
+}
+
+/// Track number parsed from `TRCK` (before `/` or `\0`).
+pub fn Id3v2Tag.track(tag: Id3v2Tag) -> Option<u32> {
+    match tag.text_view_for_id("TRCK") {
+        .Some(s) => parse_slash_pair(s).0,
+        .None => .None,
+    }
+}
+
+/// Total tracks parsed from `TRCK` (after `/` or `\0`).
+pub fn Id3v2Tag.total_tracks(tag: Id3v2Tag) -> Option<u32> {
+    match tag.text_view_for_id("TRCK") {
+        .Some(s) => parse_slash_pair(s).1,
+        .None => .None,
+    }
+}
+
+/// Disc number parsed from `TPOS` (before `/` or `\0`).
+pub fn Id3v2Tag.disc(tag: Id3v2Tag) -> Option<u32> {
+    match tag.text_view_for_id("TPOS") {
+        .Some(s) => parse_slash_pair(s).0,
+        .None => .None,
+    }
+}
+
+/// Total discs parsed from `TPOS` (after `/` or `\0`).
+pub fn Id3v2Tag.total_discs(tag: Id3v2Tag) -> Option<u32> {
+    match tag.text_view_for_id("TPOS") {
+        .Some(s) => parse_slash_pair(s).1,
+        .None => .None,
+    }
+}
+
+/// Beats per minute parsed from `TBPM`.
+pub fn Id3v2Tag.bpm(tag: Id3v2Tag) -> Option<u32> {
+    match tag.text_view_for_id("TBPM") {
+        .Some(s) => parse_unsigned_u32(s),
+        .None => .None,
+    }
+}
+
+/// Raw genre text from `TCON`.
+pub fn Id3v2Tag.genre(tag: Id3v2Tag) -> Option<str> {
+    tag.text_for_id("TCON")
+}
+
+/// Parsed genre text from `TCON` with ID3v1 `(N)`, `(RX)`, `(CR)`, and `((` escapes expanded.
+pub fn Id3v2Tag.genre_parsed(tag: Id3v2Tag) -> Option<str> {
+    match tag.text_for_id("TCON") {
+        .Some(raw) => .Some(parse_tcon(raw)),
+        .None => .None,
+    }
+}
+
+/// Collect all attached [[Picture]] frames (`APIC` / `PIC`).
+pub fn Id3v2Tag.pictures(tag: Id3v2Tag) -> Vec<Picture> {
+    let out: Vec<Picture> = Vec.new<Picture>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .Picture(p) {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Collect all [[Comment]] frames (`COMM` / `COM`).
+pub fn Id3v2Tag.comments(tag: Id3v2Tag) -> Vec<Comment> {
+    let out: Vec<Comment> = Vec.new<Comment>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .Comment(c) {
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Collect all [[Lyrics]] frames (`USLT` / `ULT`).
+pub fn Id3v2Tag.lyrics(tag: Id3v2Tag) -> Vec<Lyrics> {
+    let out: Vec<Lyrics> = Vec.new<Lyrics>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .Lyrics(l) {
+                out.push(l.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Collect all user-defined [[ExtendedText]] frames (`TXXX` / `TXX`).
+pub fn Id3v2Tag.extended_texts(tag: Id3v2Tag) -> Vec<ExtendedText> {
+    let out: Vec<ExtendedText> = Vec.new<ExtendedText>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .ExtendedText(et) {
+                out.push(et.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Collect all user-defined [[ExtendedLink]] frames (`WXXX` / `WXX`).
+pub fn Id3v2Tag.extended_links(tag: Id3v2Tag) -> Vec<ExtendedLink> {
+    let out: Vec<ExtendedLink> = Vec.new<ExtendedLink>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .ExtendedLink(el) {
+                out.push(el.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Collect all [[Popularimeter]] frames (`POPM` / `POP`).
+pub fn Id3v2Tag.popularimeters(tag: Id3v2Tag) -> Vec<Popularimeter> {
+    let out: Vec<Popularimeter> = Vec.new<Popularimeter>()
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            if f.content is .Popularimeter(pm) {
+                out.push(pm.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Map a 3-character ID3v2.2 frame ID to its canonical 4-character ID3v2.3/v2.4 ID.
+pub fn id3v22_to_v23_id(id2: str) -> Option<str> {
+    match id2 {
+        "BUF" => .Some("RBUF"),
+        "CNT" => .Some("PCNT"),
+        "COM" => .Some("COMM"),
+        "CRA" => .Some("AENC"),
+        "ETC" => .Some("ETCO"),
+        "EQU" => .Some("EQUA"),
+        "GEO" => .Some("GEOB"),
+        "IPL" => .Some("IPLS"),
+        "LNK" => .Some("LINK"),
+        "MCI" => .Some("MCDI"),
+        "MLL" => .Some("MLLT"),
+        "PIC" => .Some("APIC"),
+        "POP" => .Some("POPM"),
+        "REV" => .Some("RVRB"),
+        "RVA" => .Some("RVA2"),
+        "SLT" => .Some("SYLT"),
+        "STC" => .Some("SYTC"),
+        "TAL" => .Some("TALB"),
+        "TBP" => .Some("TBPM"),
+        "TCM" => .Some("TCOM"),
+        "TCO" => .Some("TCON"),
+        "TCR" => .Some("TCOP"),
+        "TDA" => .Some("TDAT"),
+        "TDY" => .Some("TDLY"),
+        "TEN" => .Some("TENC"),
+        "TFT" => .Some("TFLT"),
+        "TIM" => .Some("TIME"),
+        "TKE" => .Some("TKEY"),
+        "TLA" => .Some("TLAN"),
+        "TLE" => .Some("TLEN"),
+        "TMT" => .Some("TMED"),
+        "TOA" => .Some("TOPE"),
+        "TOF" => .Some("TOFN"),
+        "TOL" => .Some("TOLY"),
+        "TOT" => .Some("TOAL"),
+        "TOR" => .Some("TORY"),
+        "TP1" => .Some("TPE1"),
+        "TP2" => .Some("TPE2"),
+        "TP3" => .Some("TPE3"),
+        "TP4" => .Some("TPE4"),
+        "TPA" => .Some("TPOS"),
+        "TPB" => .Some("TPUB"),
+        "TRC" => .Some("TSRC"),
+        "TRD" => .Some("TRDA"),
+        "TRK" => .Some("TRCK"),
+        "TSI" => .Some("TSIZ"),
+        "TSS" => .Some("TSSE"),
+        "TT1" => .Some("TIT1"),
+        "TT2" => .Some("TIT2"),
+        "TT3" => .Some("TIT3"),
+        "TXT" => .Some("TEXT"),
+        "TXX" => .Some("TXXX"),
+        "TYE" => .Some("TYER"),
+        "UFI" => .Some("UFID"),
+        "ULT" => .Some("USLT"),
+        "WAF" => .Some("WOAF"),
+        "WAR" => .Some("WOAR"),
+        "WAS" => .Some("WOAS"),
+        "WCM" => .Some("WCOM"),
+        "WCP" => .Some("WCOP"),
+        "WPB" => .Some("WPUB"),
+        "WXX" => .Some("WXXX"),
+        _ => .None,
+    }
+}
+
+/// Map a 4-character ID3v2.3/v2.4 frame ID back to its 3-character ID3v2.2 equivalent.
+pub fn id3v23_to_v22_id(id3: str) -> Option<str> {
+    match id3 {
+        "RBUF" => .Some("BUF"),
+        "PCNT" => .Some("CNT"),
+        "COMM" => .Some("COM"),
+        "AENC" => .Some("CRA"),
+        "ETCO" => .Some("ETC"),
+        "EQUA" => .Some("EQU"),
+        "GEOB" => .Some("GEO"),
+        "IPLS" => .Some("IPL"),
+        "LINK" => .Some("LNK"),
+        "MCDI" => .Some("MCI"),
+        "MLLT" => .Some("MLL"),
+        "APIC" => .Some("PIC"),
+        "POPM" => .Some("POP"),
+        "RVRB" => .Some("REV"),
+        "RVA2" => .Some("RVA"),
+        "SYLT" => .Some("SLT"),
+        "SYTC" => .Some("STC"),
+        "TALB" => .Some("TAL"),
+        "TBPM" => .Some("TBP"),
+        "TCOM" => .Some("TCM"),
+        "TCON" => .Some("TCO"),
+        "TCOP" => .Some("TCR"),
+        "TDAT" => .Some("TDA"),
+        "TDLY" => .Some("TDY"),
+        "TENC" => .Some("TEN"),
+        "TFLT" => .Some("TFT"),
+        "TIME" => .Some("TIM"),
+        "TKEY" => .Some("TKE"),
+        "TLAN" => .Some("TLA"),
+        "TLEN" => .Some("TLE"),
+        "TMED" => .Some("TMT"),
+        "TOPE" => .Some("TOA"),
+        "TOFN" => .Some("TOF"),
+        "TOLY" => .Some("TOL"),
+        "TOAL" => .Some("TOT"),
+        "TORY" => .Some("TOR"),
+        "TPE1" => .Some("TP1"),
+        "TPE2" => .Some("TP2"),
+        "TPE3" => .Some("TP3"),
+        "TPE4" => .Some("TP4"),
+        "TPOS" => .Some("TPA"),
+        "TPUB" => .Some("TPB"),
+        "TSRC" => .Some("TRC"),
+        "TRDA" => .Some("TRD"),
+        "TRCK" => .Some("TRK"),
+        "TSIZ" => .Some("TSI"),
+        "TSSE" => .Some("TSS"),
+        "TIT1" => .Some("TT1"),
+        "TIT2" => .Some("TT2"),
+        "TIT3" => .Some("TT3"),
+        "TEXT" => .Some("TXT"),
+        "TXXX" => .Some("TXX"),
+        "TYER" => .Some("TYE"),
+        "UFID" => .Some("UFI"),
+        "USLT" => .Some("ULT"),
+        "WOAF" => .Some("WAF"),
+        "WOAR" => .Some("WAR"),
+        "WOAS" => .Some("WAS"),
+        "WCOM" => .Some("WCM"),
+        "WCOP" => .Some("WCP"),
+        "WPUB" => .Some("WPB"),
+        "WXXX" => .Some("WXX"),
+        _ => .None,
+    }
+}
+
+priv fn normalize_frame_id(id: str) -> str {
+    if id.len() == 3u64 {
+        match id3v22_to_v23_id(id) {
+            .Some(mapped) => mapped,
+            .None => id.clone(),
+        }
+    } else {
+        id.clone()
+    }
+}
+
+/// Expand ID3v2 `TCON` genre references (`(31)` -> `"Trance"`, `(RX)` -> `"Remix"`,
+/// `(CR)` -> `"Cover"`, `((...` -> `(...`), matching `rust-id3`'s `tcon::Parser::parse_tcon`.
+pub fn parse_tcon(raw: str) -> str {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    if n == 0u64 || bs[0u64] != 0x28u8 {
+        return raw.clone()
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    let pos: u64 = 0u64
+    while pos < n && bs[pos] == 0x28u8 {
+        // Escaped "((" consumes the rest of the string as literal "(..."
+        if pos + 1u64 < n && bs[pos + 1u64] == 0x28u8 {
+            parts.push(raw[(pos + 1u64)..n].clone())
+            pos = n
+            break
+        }
+        // "(RX)" -> Remix
+        if pos + 3u64 < n && bs[pos + 1u64] == 0x52u8 && bs[pos + 2u64] == 0x58u8 && bs[pos + 3u64] == 0x29u8 {
+            parts.push("Remix")
+            pos = pos + 4u64
+            continue
+        }
+        // "(CR)" -> Cover
+        if pos + 3u64 < n && bs[pos + 1u64] == 0x43u8 && bs[pos + 2u64] == 0x52u8 && bs[pos + 3u64] == 0x29u8 {
+            parts.push("Cover")
+            pos = pos + 4u64
+            continue
+        }
+        // "(digits)"
+        let k: u64 = pos + 1u64
+        let num: u64 = 0u64
+        let digits: u64 = 0u64
+        let overflowed: bool = false
+        while k < n && std.text.is_ascii_digit(bs[k]) {
+            if num > 1_000_000u64 {
+                overflowed = true
+            } else {
+                num = num * 10u64 + (bs[k] - 0x30u8).to_u64()
+            }
+            digits = digits + 1u64
+            k = k + 1u64
+        }
+        if digits > 0u64 && !overflowed && k < n && bs[k] == 0x29u8 {
+            if num < ID3V1_GENRE_COUNT {
+                if id3v1_genre_name(num.to_u8()) is .Some(gname) {
+                    parts.push(gname)
+                }
+            } else {
+                parts.push("(${num})")
+            }
+            pos = k + 1u64
+        } else {
+            break
+        }
+    }
+    if parts.is_empty() {
+        return raw.clone()
+    }
+    if pos < n {
+        let trailer: str = raw[pos..n].clone()
+        if !trailer.is_empty() {
+            parts.push(trailer)
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Split a string on NUL (`\0`) bytes without allocating if no NUL is present.
+priv fn split_nul(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    while start <= n {
+        let hit: u64 = std.bytes.find_byte(bs, start, n, 0u8)
+        out.push(s[start..hit].clone())
+        if hit >= n {
+            break
+        }
+        start = hit + 1u64
+    }
+    out
+}
+
+/// Parse an unsigned decimal string into `u32` (trimming leading zeros, rejecting non-digits).
+priv fn parse_unsigned_u32(s: str) -> Option<u32> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xffff_ffffu64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse a signed integer string (matching `TYER` parsing in `rust-id3`, allowing leading zeros/minus).
+priv fn parse_signed_i32(s: str) -> Option<i32> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if bs[0u64] == 0x2du8 {
+        neg = true
+        i = 1u64
+    } else if bs[0u64] == 0x2bu8 {
+        i = 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let acc: i64 = 0i64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 0x30u8).to_i64()
+        if acc > 2_147_483_648i64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let val: i64 = if neg { -acc } else { acc }
+    if val < -2_147_483_648i64 || val > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(val.to_i32())
+}
+
+/// Extract a leading 4-digit year from an ISO-8601 `TDRC` timestamp string (e.g. `"2025-04-12"`).
+priv fn parse_leading_year(s: str) -> Option<i32> {
+    let bs: [u8] = s
+    if bs.len() < 4u64 {
+        return .None
+    }
+    let acc: i32 = 0i32
+    for i in 0u64..4u64 {
+        let b: u8 = bs[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10i32 + (b - 0x30u8).to_i32()
+    }
+    .Some(acc)
+}
+
+/// Parse `"a/b"` or `"a\0b"` or `"a"` into `(Option<u32>, Option<u32>)`, matching `rust-id3`.
+priv fn parse_slash_pair(s: str) -> (Option<u32>, Option<u32>) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let sep: u64 = std.bytes.find_byte2(bs, 0u64, n, 0x2fu8, 0u8)
+    let a: Option<u32> = parse_unsigned_u32(s[0u64..sep])
+    if a.is_none() {
+        return (.None, .None)
+    }
+    if sep < n {
+        let b: Option<u32> = parse_unsigned_u32(s[(sep + 1u64)..n])
+        (a, b)
+    } else {
+        (a, .None)
+    }
+}
+
+/// Returns `true` if `data` starts with a 10-byte `ID3` header.
+@inline
+pub fn has_id3v2(data: [u8]) -> bool {
+    data.len() >= 10u64
+        && data[0u64] == 0x49u8
+        && data[1u64] == 0x44u8
+        && data[2u64] == 0x33u8
+}
+
+/// Replace ASCII `'/'` with `'\0'` (used for multi-value ID3v2.2/v2.3 frames `TPE1`/`TCOM`/`TEXT`/`TOLY`/`TOPE`).
+priv fn replace_slash_with_nul(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if std.bytes.find_byte(bs, 0u64, n, 0x2fu8) >= n {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte(bs, pos, n, 0x2fu8)
+        if hit > pos {
+            out.push_bytes(bs[pos..hit])
+        }
+        if hit < n {
+            out.push_byte(0u8)
+            pos = hit + 1u64
+        } else {
+            break
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Replace `'\0'` with `'/'` when encoding multi-valued text frames to ID3v2.2 / ID3v2.3.
+priv fn replace_nul_with_slash(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if std.bytes.find_byte(bs, 0u64, n, 0u8) >= n {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte(bs, pos, n, 0u8)
+        if hit > pos {
+            out.push_bytes(bs[pos..hit])
+        }
+        if hit < n {
+            out.push_byte(0x2fu8)
+            pos = hit + 1u64
+        } else {
+            break
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Fast 4-byte ASCII `u32` ID constants for zero-alloc register dispatch.
+priv const ID_APIC: u32 = 0x4150_4943u32
+priv const ID_TXXX: u32 = 0x5458_5858u32
+priv const ID_WXXX: u32 = 0x5758_5858u32
+priv const ID_COMM: u32 = 0x434f_4d4du32
+priv const ID_USLT: u32 = 0x5553_4c54u32
+priv const ID_POPM: u32 = 0x504f_504du32
+priv const ID_PRIV: u32 = 0x5052_4956u32
+priv const ID_UFID: u32 = 0x5546_4944u32
+priv const ID_CHAP: u32 = 0x4348_4150u32
+priv const ID_CTOC: u32 = 0x4354_4f43u32
+priv const ID_GRP1: u32 = 0x4752_5031u32
+priv const ID_TPE1: u32 = 0x5450_4531u32
+priv const ID_TCOM: u32 = 0x5443_4f4du32
+priv const ID_TEXT: u32 = 0x5445_5854u32
+priv const ID_TOLY: u32 = 0x544f_4c59u32
+priv const ID_TOPE: u32 = 0x544f_5045u32
+
+@inline
+priv fn decode_frame_id(id_bytes: [u8]) -> str fails { TagError } {
+    try {
+        std.bytes.to_str_ascii(id_bytes)?
+    } catch {
+        std.Malformed { .. } => decode_utf8(id_bytes)?,
+    }
+}
+
+@inline
+priv fn id_str_to_u32(id: str) -> u32 {
+    let bs: [u8] = id
+    if bs.len() == 4u64 {
+        std.bytes.load_u32_be(bs, 0u64)
+    } else {
+        0u32
+    }
+}
+
+priv fn decode_text_frame(payload: [u8], version: Id3v2Version, slash_multi: bool, frame_at: u64) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if payload.len() == 0u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let enc: TextEncoding = TextEncoding.from_byte(payload[0u64])?
+    let rest: [u8] = payload[1u64..payload.len()]
+    let end: u64 = match version {
+        .V24 => find_closing_delim(enc, rest) ?? rest.len(),
+        .V22 | .V23 => find_delim(enc, rest, 0u64) ?? rest.len(),
+    }
+    let text: str = decode_text(enc, rest[0u64..end])?
+    let final_text: str = if slash_multi && (version == .V22 || version == .V23) {
+        replace_slash_with_nul(text)
+    } else {
+        text
+    }
+    (.Text(final_text), .Some(enc))
+}
+
+priv fn decode_txxx_frame(payload: [u8], frame_at: u64) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if payload.len() == 0u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let enc: TextEncoding = TextEncoding.from_byte(payload[0u64])?
+    let rest: [u8] = payload[1u64..payload.len()]
+    let .Some(d) = find_delim(enc, rest, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let description: str = decode_text(enc, rest[0u64..d])?
+    let val_start: u64 = d + enc.delim_len()
+    let value: str = decode_text(enc, rest[val_start..rest.len()])?
+    (.ExtendedText(ExtendedText { description, value }), .Some(enc))
+}
+
+priv fn decode_wxxx_frame(payload: [u8], frame_at: u64) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if payload.len() == 0u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let enc: TextEncoding = TextEncoding.from_byte(payload[0u64])?
+    let rest: [u8] = payload[1u64..payload.len()]
+    let .Some(d) = find_delim(enc, rest, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let description: str = decode_text(enc, rest[0u64..d])?
+    let link_start: u64 = d + enc.delim_len()
+    let link: str = decode_latin1(rest[link_start..rest.len()])
+    (.ExtendedLink(ExtendedLink { description, link }), .Some(enc))
+}
+
+priv fn decode_comm_or_uslt(payload: [u8], is_lyrics: bool, frame_at: u64) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if payload.len() < 4u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let enc: TextEncoding = TextEncoding.from_byte(payload[0u64])?
+    let lang: str = decode_latin1(payload[1u64..4u64])
+    let rest: [u8] = payload[4u64..payload.len()]
+    let .Some(d) = find_delim(enc, rest, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let description: str = decode_text(enc, rest[0u64..d])?
+    let txt_start: u64 = d + enc.delim_len()
+    let text: str = decode_text(enc, rest[txt_start..rest.len()])?
+    if is_lyrics {
+        (.Lyrics(Lyrics { lang, description, text }), .Some(enc))
+    } else {
+        (.Comment(Comment { lang, description, text }), .Some(enc))
+    }
+}
+
+priv fn decode_apic_frame(payload: [u8], is_v22: bool, limits: ParseLimits, frame_at: u64) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if payload.len() < 4u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let enc: TextEncoding = TextEncoding.from_byte(payload[0u64])?
+    let mime_type: str = ""
+    let pt_pos: u64 = 0u64
+    if is_v22 {
+        if payload.len() < 5u64 {
+            fail .MalformedFrame { at: frame_at }
+        }
+        let fmt: str = decode_latin1(payload[1u64..4u64])
+        mime_type = match fmt {
+            "PNG" => "image/png",
+            "JPG" => "image/jpeg",
+            _ => fail .UnsupportedFeature { code: FEATURE_V22_PICTURE_FORMAT },
+        }
+        pt_pos = 4u64
+    } else {
+        let .Some(d1) = find_delim(.Latin1, payload, 1u64) else {
+            fail .MalformedFrame { at: frame_at }
+        }
+        mime_type = decode_latin1(payload[1u64..d1])
+        pt_pos = d1 + 1u64
+        if pt_pos >= payload.len() {
+            fail .MalformedFrame { at: frame_at }
+        }
+    }
+    let picture_type: PictureType = PictureType.from_u8(payload[pt_pos])
+    let desc_start: u64 = pt_pos + 1u64
+    let .Some(d2) = find_delim(enc, payload, desc_start) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let description: str = decode_text(enc, payload[desc_start..d2])?
+    let img_start: u64 = d2 + enc.delim_len()
+    let img_len: u64 = payload.len() - img_start
+    if img_len > limits.max_picture_bytes {
+        fail .LimitExceeded { limit: limits.max_picture_bytes }
+    }
+    let img_data: Vec<u8> = Vec.with_capacity<u8>(img_len)
+    if img_len > 0u64 {
+        img_data.push_bytes(payload[img_start..payload.len()])
+    }
+    (.Picture(Picture { mime_type, picture_type, description, data: move img_data }), .Some(enc))
+}
+
+priv fn decode_popm_frame(payload: [u8], frame_at: u64) -> FrameContent fails { TagError } {
+    let .Some(d) = find_delim(.Latin1, payload, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    if d + 1u64 >= payload.len() {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let email: str = decode_latin1(payload[0u64..d])
+    let rating: u8 = payload[d + 1u64]
+    let cnt_start: u64 = d + 2u64
+    let cnt_rem: u64 = payload.len() - cnt_start
+    let cnt_len: u64 = if cnt_rem > 8u64 { 8u64 } else { cnt_rem }
+    let play_count: u64 = 0u64
+    for i in 0u64..cnt_len {
+        play_count = (play_count << 8u64) | payload[cnt_start + i].to_u64()
+    }
+    .Popularimeter(Popularimeter { email, rating, play_count })
+}
+
+priv fn decode_priv_or_ufid(payload: [u8], is_ufid: bool, frame_at: u64) -> FrameContent fails { TagError } {
+    let .Some(d) = find_delim(.Latin1, payload, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let owner: str = decode_latin1(payload[0u64..d])
+    let data_start: u64 = d + 1u64
+    let rem: u64 = payload.len() - data_start
+    let raw: Vec<u8> = Vec.with_capacity<u8>(rem)
+    if rem > 0u64 {
+        raw.push_bytes(payload[data_start..payload.len()])
+    }
+    if is_ufid {
+        .UniqueFileId(UniqueFileId { owner, identifier: move raw })
+    } else {
+        .Private(PrivateFrame { owner, data: move raw })
+    }
+}
+
+priv fn decode_chap_frame(payload: [u8], version: Id3v2Version, limits: ParseLimits, depth: u64, frame_at: u64) -> FrameContent fails { TagError } {
+    if depth >= limits.max_nesting_depth {
+        fail .LimitExceeded { limit: limits.max_nesting_depth }
+    }
+    let .Some(d) = find_delim(.Latin1, payload, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let element_id: str = decode_latin1(payload[0u64..d])
+    let off: u64 = d + 1u64
+    if payload.len() < off || payload.len() - off < 16u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let start_time: u32 = std.bytes.load_u32_be(payload, off)
+    let end_time: u32 = std.bytes.load_u32_be(payload, off + 4u64)
+    let start_offset: u32 = std.bytes.load_u32_be(payload, off + 8u64)
+    let end_offset: u32 = std.bytes.load_u32_be(payload, off + 12u64)
+    let sub_slice: [u8] = payload[(off + 16u64)..payload.len()]
+    let frames: Vec<Frame> = parse_frames_slice(sub_slice, version, false, limits, depth + 1u64)?
+    .Chapter(Chapter { element_id, start_time, end_time, start_offset, end_offset, frames: move frames })
+}
+
+priv fn decode_ctoc_frame(payload: [u8], version: Id3v2Version, limits: ParseLimits, depth: u64, frame_at: u64) -> FrameContent fails { TagError } {
+    if depth >= limits.max_nesting_depth {
+        fail .LimitExceeded { limit: limits.max_nesting_depth }
+    }
+    let .Some(d) = find_delim(.Latin1, payload, 0u64) else {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let element_id: str = decode_latin1(payload[0u64..d])
+    let off: u64 = d + 1u64
+    if payload.len() < off || payload.len() - off < 2u64 {
+        fail .MalformedFrame { at: frame_at }
+    }
+    let flags_b: u8 = payload[off]
+    let top_level: bool = (flags_b & 2u8) != 0u8
+    let ordered: bool = (flags_b & 1u8) != 0u8
+    let count: u64 = payload[off + 1u64].to_u64()
+    off = off + 2u64
+    let elements: Vec<str> = Vec.with_capacity<str>(count)
+    for _ in 0u64..count {
+        let .Some(ed) = find_delim(.Latin1, payload, off) else {
+            fail .MalformedFrame { at: frame_at }
+        }
+        elements.push(decode_latin1(payload[off..ed]))
+        off = ed + 1u64
+    }
+    let frames: Vec<Frame> = parse_frames_slice(payload[off..payload.len()], version, false, limits, depth + 1u64)?
+    .TableOfContents(TableOfContents { element_id, top_level, ordered, elements: move elements, frames: move frames })
+}
+
+priv fn decode_frame_content(
+    id_u32: u32,
+    is_v22_pic: bool,
+    payload: [u8],
+    version: Id3v2Version,
+    limits: ParseLimits,
+    depth: u64,
+    frame_at: u64,
+) -> (FrameContent, Option<TextEncoding>) fails { TagError } {
+    if is_v22_pic {
+        return decode_apic_frame(payload, true, limits, frame_at)?
+    }
+    match id_u32 {
+        ID_APIC => decode_apic_frame(payload, false, limits, frame_at)?,
+        ID_TXXX => decode_txxx_frame(payload, frame_at)?,
+        ID_WXXX => decode_wxxx_frame(payload, frame_at)?,
+        ID_COMM => decode_comm_or_uslt(payload, false, frame_at)?,
+        ID_USLT => decode_comm_or_uslt(payload, true, frame_at)?,
+        ID_POPM => (decode_popm_frame(payload, frame_at)?, .None),
+        ID_PRIV => (decode_priv_or_ufid(payload, false, frame_at)?, .None),
+        ID_UFID => (decode_priv_or_ufid(payload, true, frame_at)?, .None),
+        ID_CHAP => (decode_chap_frame(payload, version, limits, depth, frame_at)?, .None),
+        ID_CTOC => (decode_ctoc_frame(payload, version, limits, depth, frame_at)?, .None),
+        ID_TPE1 | ID_TCOM | ID_TEXT | ID_TOLY | ID_TOPE => {
+            decode_text_frame(payload, version, true, frame_at)?
+        },
+        ID_GRP1 => decode_text_frame(payload, version, false, frame_at)?,
+        _ => {
+            let lead: u32 = id_u32 >> 24u32
+            if lead == 0x54u32 {
+                decode_text_frame(payload, version, false, frame_at)?
+            } else if lead == 0x57u32 {
+                let url: str = decode_utf8(payload)?
+                (.Link(url), .None)
+            } else {
+                let raw: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+                if payload.len() > 0u64 {
+                    raw.push_bytes(payload)
+                }
+                (.Unknown(move raw), .None)
+            }
+        },
+    }
+}
+
+priv fn parse_frames_slice(
+    body: [u8],
+    version: Id3v2Version,
+    tag_unsync_v24: bool,
+    limits: ParseLimits,
+    depth: u64,
+) -> Vec<Frame> fails { TagError } {
+    let n: u64 = body.len()
+    let frames: Vec<Frame> = Vec.with_capacity<Frame>(16u64)
+    let pos: u64 = 0u64
+
+    match version {
+        .V22 => {
+            while n - pos >= 6u64 {
+                if body[pos] == 0u8 {
+                    break
+                }
+                if frames.len() >= limits.max_frames {
+                    fail .LimitExceeded { limit: limits.max_frames }
+                }
+                let raw_id: str = decode_utf8(body[pos..(pos + 3u64)])?
+                let sz: u64 = std.bytes.load_u24_be(body, pos + 3u64).to_u64()
+                let data_start: u64 = pos + 6u64
+                if sz > n - data_start {
+                    fail .Truncated { needed: data_start + sz, available: n }
+                }
+                let payload: [u8] = body[data_start..(data_start + sz)]
+                let canon_id: str = normalize_frame_id(raw_id)
+                let id_u32: u32 = id_str_to_u32(canon_id)
+                let is_pic: bool = raw_id == "PIC"
+                let (content, encoding) = decode_frame_content(id_u32, is_pic, payload, .V22, limits, depth, pos)?
+                frames.push(Frame {
+                    id: canon_id,
+                    content: move content,
+                    encoding,
+                    tag_alter_preservation: false,
+                    file_alter_preservation: false,
+                    read_only: false,
+                })
+                pos = data_start + sz
+            }
+        },
+        .V23 => {
+            while n - pos >= 10u64 {
+                if body[pos] == 0u8 {
+                    break
+                }
+                if frames.len() >= limits.max_frames {
+                    fail .LimitExceeded { limit: limits.max_frames }
+                }
+                let id_bytes: [u8] = body[pos..(pos + 4u64)]
+                let id_str: str = decode_frame_id(id_bytes)?
+                let id_u32: u32 = std.bytes.load_u32_be(body, pos)
+                let sz: u64 = std.bytes.load_u32_be(body, pos + 4u64).to_u64()
+                let flags: u16 = std.bytes.load_u16_be(body, pos + 8u64)
+                let data_start: u64 = pos + 10u64
+                if sz > n - data_start {
+                    fail .Truncated { needed: data_start + sz, available: n }
+                }
+                if (flags & 0x0080u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_FRAME_COMPRESSION }
+                }
+                if (flags & 0x0040u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_FRAME_ENCRYPTION }
+                }
+                if (flags & 0x0020u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_GROUPING_IDENTITY }
+                }
+                let payload: [u8] = body[data_start..(data_start + sz)]
+                let (content, encoding) = decode_frame_content(id_u32, false, payload, .V23, limits, depth, pos)?
+                frames.push(Frame {
+                    id: id_str,
+                    content: move content,
+                    encoding,
+                    tag_alter_preservation: (flags & 0x8000u16) != 0u16,
+                    file_alter_preservation: (flags & 0x4000u16) != 0u16,
+                    read_only: (flags & 0x2000u16) != 0u16,
+                })
+                pos = data_start + sz
+            }
+        },
+        .V24 => {
+            while n - pos >= 10u64 {
+                if body[pos] == 0u8 {
+                    break
+                }
+                if frames.len() >= limits.max_frames {
+                    fail .LimitExceeded { limit: limits.max_frames }
+                }
+                let id_bytes: [u8] = body[pos..(pos + 4u64)]
+                let id_str: str = decode_frame_id(id_bytes)?
+                let id_u32: u32 = std.bytes.load_u32_be(body, pos)
+                let sz: u64 = decode_synchsafe_u32(std.bytes.load_u32_be(body, pos + 4u64)).to_u64()
+                let flags: u16 = std.bytes.load_u16_be(body, pos + 8u64)
+                let data_start: u64 = pos + 10u64
+                if sz > n - data_start {
+                    fail .Truncated { needed: data_start + sz, available: n }
+                }
+                if (flags & 0x0008u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_FRAME_COMPRESSION }
+                }
+                if (flags & 0x0004u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_FRAME_ENCRYPTION }
+                }
+                if (flags & 0x0040u16) != 0u16 {
+                    fail .UnsupportedFeature { code: FEATURE_GROUPING_IDENTITY }
+                }
+                let payload_start: u64 = data_start
+                let payload_end: u64 = data_start + sz
+                if (flags & 0x0001u16) != 0u16 {
+                    // Data length indicator: 4-byte synchsafe integer preceding frame data.
+                    if sz < 4u64 {
+                        fail .MalformedFrame { at: pos }
+                    }
+                    payload_start = payload_start + 4u64
+                }
+                let raw_payload: [u8] = body[payload_start..payload_end]
+                let frame_unsync: bool = ((flags & 0x0002u16) != 0u16) || tag_unsync_v24
+                let (content, encoding) = if frame_unsync && has_unsync_sequences(raw_payload) {
+                    let dec: Vec<u8> = decode_unsync(raw_payload)
+                    decode_frame_content(id_u32, false, dec.view_of(), .V24, limits, depth, pos)?
+                } else {
+                    decode_frame_content(id_u32, false, raw_payload, .V24, limits, depth, pos)?
+                }
+                frames.push(Frame {
+                    id: id_str,
+                    content: move content,
+                    encoding,
+                    tag_alter_preservation: (flags & 0x4000u16) != 0u16,
+                    file_alter_preservation: (flags & 0x2000u16) != 0u16,
+                    read_only: (flags & 0x1000u16) != 0u16,
+                })
+                pos = payload_end
+            }
+        },
+    }
+
+    frames
+}
+
+/// Parse an ID3v2.2 / v2.3 / v2.4 tag from the start of `data` using default [[ParseLimits]].
+pub fn parse_id3v2(data: [u8]) -> Id3v2Tag fails { TagError } {
+    parse_id3v2_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse an ID3v2.2 / v2.3 / v2.4 tag from the start of `data` enforcing `limits`.
+pub fn parse_id3v2_with_limits(data: [u8], limits: ParseLimits) -> Id3v2Tag fails { TagError } {
+    let n: u64 = data.len()
+    if !has_id3v2(data) {
+        fail .NoTag
+    }
+    let ver_major: u8 = data[3u64]
+    let ver_minor: u8 = data[4u64]
+    let version: Id3v2Version = match ver_major {
+        2u8 => .V22,
+        3u8 => .V23,
+        4u8 => .V24,
+        _ => fail .UnsupportedVersion { major: ver_major, minor: ver_minor },
+    }
+    let flags_b: u8 = data[5u64]
+    if (flags_b & 0x0fu8) != 0u8 {
+        fail .MalformedHeader { at: 5u64 }
+    }
+    let unsync: bool = (flags_b & 0x80u8) != 0u8
+    let compression_v22: bool = version == .V22 && (flags_b & 0x40u8) != 0u8
+    if compression_v22 {
+        fail .UnsupportedFeature { code: FEATURE_ID3V22_COMPRESSION }
+    }
+    let has_ext: bool = version != .V22 && (flags_b & 0x40u8) != 0u8
+    let experimental: bool = version != .V22 && (flags_b & 0x20u8) != 0u8
+    let has_footer: bool = version == .V24 && (flags_b & 0x10u8) != 0u8
+
+    let tag_size: u32 = read_synchsafe_u32(data, 6u64)?
+    let tag_size_u64: u64 = tag_size.to_u64()
+    if tag_size_u64 > limits.max_tag_bytes {
+        fail .LimitExceeded { limit: limits.max_tag_bytes }
+    }
+    let body_end: u64 = 10u64 + tag_size_u64
+    if body_end > n {
+        fail .Truncated { needed: body_end, available: n }
+    }
+
+    let total_bytes: u64 = if has_footer && body_end + 10u64 <= n {
+        // Optional v2.4 footer starts with "3DI"
+        if data[body_end] == 0x33u8 && data[body_end + 1u64] == 0x44u8 && data[body_end + 2u64] == 0x49u8 {
+            body_end + 10u64
+        } else {
+            body_end
+        }
+    } else {
+        body_end
+    }
+
+    let raw_body: [u8] = data[10u64..body_end]
+    let flags: Id3v2Flags = Id3v2Flags {
+        unsynchronisation: unsync,
+        extended_header: has_ext,
+        experimental,
+        footer: has_footer,
+        compression_v22,
+    }
+
+    // Tag-level unsynchronisation applies to the whole body in ID3v2.2 / ID3v2.3.
+    let (frames, ext_size) = if (version == .V22 || version == .V23) && unsync && has_unsync_sequences(raw_body) {
+        let dec_body: Vec<u8> = decode_unsync(raw_body)
+        parse_body_with_ext(dec_body.view_of(), version, has_ext, false, limits)?
+    } else {
+        parse_body_with_ext(raw_body, version, has_ext, version == .V24 && unsync, limits)?
+    }
+
+    Id3v2Tag {
+        version,
+        header: Id3v2Header {
+            version,
+            revision: ver_minor,
+            flags,
+            tag_size,
+            ext_header_size: ext_size,
+        },
+        frames: move frames,
+        total_bytes,
+    }
+}
+
+priv fn parse_body_with_ext(
+    body: [u8],
+    version: Id3v2Version,
+    has_ext: bool,
+    tag_unsync_v24: bool,
+    limits: ParseLimits,
+) -> (Vec<Frame>, u32) fails { TagError } {
+    let ext_skip: u64 = 0u64
+    let ext_size_u32: u32 = 0u32
+    if has_ext {
+        if body.len() < 6u64 {
+            fail .MalformedHeader { at: 10u64 }
+        }
+        match version {
+            .V24 => {
+                let sz: u32 = read_synchsafe_u32(body, 0u64)?
+                if sz < 6u32 || sz.to_u64() > body.len() {
+                    fail .MalformedHeader { at: 10u64 }
+                }
+                ext_size_u32 = sz
+                ext_skip = sz.to_u64()
+            },
+            .V23 => {
+                // ID3v2.3 §3.2: 4-byte non-synchsafe size excludes itself (typically 6 or 10).
+                let sz: u32 = std.bytes.load_u32_be(body, 0u64)
+                let total_ext: u64 = 4u64 + sz.to_u64()
+                if sz < 6u32 || total_ext > body.len() {
+                    fail .MalformedHeader { at: 10u64 }
+                }
+                ext_size_u32 = total_ext.to_u32()
+                ext_skip = total_ext
+            },
+            .V22 => (),
+        }
+    }
+    let frames: Vec<Frame> = parse_frames_slice(body[ext_skip..body.len()], version, tag_unsync_v24, limits, 0u64)?
+    (move frames, ext_size_u32)
+}
+
+// --- ID3v2 Encoder ---
+
+priv fn push_lang3(mut out: std.bytes.Bytes, lang: str) {
+    let bs: [u8] = lang
+    for i in 0u64..3u64 {
+        if i < bs.len() {
+            out.push_byte(bs[i])
+        } else {
+            out.push_byte(0x20u8)
+        }
+    }
+}
+
+priv fn encode_frame_payload(
+    content: FrameContent,
+    version: Id3v2Version,
+    enc: TextEncoding,
+) -> Vec<u8> fails { TagError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match content {
+        .Text(s) => {
+            out.push_byte(enc.to_byte())
+            let txt: str = match version {
+                .V22 | .V23 => replace_nul_with_slash(s),
+                .V24 => s.clone(),
+            }
+            push_encoded_text(mut out, enc, txt)
+        },
+        .ExtendedText(et) => {
+            out.push_byte(enc.to_byte())
+            push_encoded_text(mut out, enc, et.description)
+            push_delim(mut out, enc)
+            push_encoded_text(mut out, enc, et.value)
+        },
+        .Link(url) => {
+            out.push_str(url)
+        },
+        .ExtendedLink(el) => {
+            out.push_byte(enc.to_byte())
+            push_encoded_text(mut out, enc, el.description)
+            push_delim(mut out, enc)
+            push_encoded_text(mut out, .Latin1, el.link)
+        },
+        .Comment(c) => {
+            out.push_byte(enc.to_byte())
+            push_lang3(mut out, c.lang)
+            push_encoded_text(mut out, enc, c.description)
+            push_delim(mut out, enc)
+            push_encoded_text(mut out, enc, c.text)
+        },
+        .Lyrics(l) => {
+            out.push_byte(enc.to_byte())
+            push_lang3(mut out, l.lang)
+            push_encoded_text(mut out, enc, l.description)
+            push_delim(mut out, enc)
+            push_encoded_text(mut out, enc, l.text)
+        },
+        .Picture(p) => {
+            out.push_byte(enc.to_byte())
+            match version {
+                .V22 => {
+                    let fmt3: str = match p.mime_type {
+                        "image/jpeg" | "image/jpg" => "JPG",
+                        "image/png" => "PNG",
+                        _ => fail .InvalidInput,
+                    }
+                    out.push_str(fmt3)
+                },
+                .V23 | .V24 => {
+                    push_encoded_text(mut out, .Latin1, p.mime_type)
+                    out.push_byte(0u8)
+                },
+            }
+            out.push_byte(p.picture_type.to_u8())
+            push_encoded_text(mut out, enc, p.description)
+            push_delim(mut out, enc)
+            out.push_bytes(p.data.view_of())
+        },
+        .Popularimeter(pm) => {
+            push_encoded_text(mut out, .Latin1, pm.email)
+            out.push_byte(0u8)
+            out.push_byte(pm.rating)
+            if pm.play_count > 0u64 {
+                // Emit minimal big-endian bytes (at least 4 bytes for standard compatibility when <= u32::MAX).
+                if pm.play_count <= 0xffff_ffffu64 {
+                    out.push_u32_be(pm.play_count.to_u32())
+                } else {
+                    out.push_u64_be(pm.play_count)
+                }
+            }
+        },
+        .Private(pr) => {
+            push_encoded_text(mut out, .Latin1, pr.owner)
+            out.push_byte(0u8)
+            out.push_bytes(pr.data.view_of())
+        },
+        .UniqueFileId(uf) => {
+            push_encoded_text(mut out, .Latin1, uf.owner)
+            out.push_byte(0u8)
+            out.push_bytes(uf.identifier.view_of())
+        },
+        .Chapter(ch) => {
+            push_encoded_text(mut out, .Latin1, ch.element_id)
+            out.push_byte(0u8)
+            out.push_u32_be(ch.start_time)
+            out.push_u32_be(ch.end_time)
+            out.push_u32_be(ch.start_offset)
+            out.push_u32_be(ch.end_offset)
+            for i in 0u64..ch.frames.len() {
+                if ch.frames.get_view(i) is .Some(sf) {
+                    encode_single_frame(mut out, sf, version, enc, false)?
+                }
+            }
+        },
+        .TableOfContents(tc) => {
+            push_encoded_text(mut out, .Latin1, tc.element_id)
+            out.push_byte(0u8)
+            let fl: u8 = (if tc.top_level { 2u8 } else { 0u8 }) | (if tc.ordered { 1u8 } else { 0u8 })
+            out.push_byte(fl)
+            if tc.elements.len() > 255u64 {
+                fail .InvalidInput
+            }
+            out.push_byte(tc.elements.len().to_u8())
+            for i in 0u64..tc.elements.len() {
+                if tc.elements.get_view(i) is .Some(el) {
+                    push_encoded_text(mut out, .Latin1, el)
+                    out.push_byte(0u8)
+                }
+            }
+            for i in 0u64..tc.frames.len() {
+                if tc.frames.get_view(i) is .Some(sf) {
+                    encode_single_frame(mut out, sf, version, enc, false)?
+                }
+            }
+        },
+        .Unknown(raw) => {
+            out.push_bytes(raw.view_of())
+        },
+    }
+    out.into_vec()
+}
+
+priv fn encode_single_frame(
+    mut out: std.bytes.Bytes,
+    frame: Frame,
+    version: Id3v2Version,
+    default_enc: TextEncoding,
+    frame_unsync: bool,
+) fails { TagError } {
+    let enc: TextEncoding = match frame.encoding {
+        .Some(e) => match version {
+            .V22 | .V23 => match e {
+                .Latin1 | .Utf16 => e,
+                .Utf16Be | .Utf8 => .Utf16,
+            },
+            .V24 => e,
+        },
+        .None => match version {
+            .V22 | .V23 => match default_enc {
+                .Latin1 | .Utf16 => default_enc,
+                .Utf16Be | .Utf8 => .Utf16,
+            },
+            .V24 => default_enc,
+        },
+    }
+    let payload: Vec<u8> = encode_frame_payload(frame.content, version, enc)?
+
+    match version {
+        .V22 => {
+            let id2: str = if frame.id.len() == 3u64 {
+                frame.id.clone()
+            } else {
+                match id3v23_to_v22_id(frame.id) {
+                    .Some(s) => s,
+                    .None => fail .InvalidInput,
+                }
+            }
+            if id2.len() != 3u64 || payload.len() > 0x00ff_ffffu64 {
+                fail .InvalidInput
+            }
+            out.push_str(id2)
+            out.push_u24_be(payload.len().to_u32())
+            out.push_bytes(payload.view_of())
+        },
+        .V23 => {
+            if frame.id.len() != 4u64 || payload.len() > 0xffff_ffffu64 {
+                fail .InvalidInput
+            }
+            let fl: u16 = (if frame.tag_alter_preservation { 0x8000u16 } else { 0u16 })
+                | (if frame.file_alter_preservation { 0x4000u16 } else { 0u16 })
+                | (if frame.read_only { 0x2000u16 } else { 0u16 })
+            out.push_str(frame.id)
+            out.push_u32_be(payload.len().to_u32())
+            out.push_u16_be(fl)
+            out.push_bytes(payload.view_of())
+        },
+        .V24 => {
+            if frame.id.len() != 4u64 {
+                fail .InvalidInput
+            }
+            let final_payload: Vec<u8> = if frame_unsync {
+                encode_unsync(payload.view_of())
+            } else {
+                move payload
+            }
+            if final_payload.len() > MAX_SYNCHSAFE_U32.to_u64() {
+                fail .InvalidInput
+            }
+            let fl: u16 = (if frame.tag_alter_preservation { 0x4000u16 } else { 0u16 })
+                | (if frame.file_alter_preservation { 0x2000u16 } else { 0u16 })
+                | (if frame.read_only { 0x1000u16 } else { 0u16 })
+                | (if frame_unsync { 0x0002u16 } else { 0u16 })
+            out.push_str(frame.id)
+            out.push_u32_be(encode_synchsafe_u32(final_payload.len().to_u32())?)
+            out.push_u16_be(fl)
+            out.push_bytes(final_payload.view_of())
+        },
+    }
+}
+
+/// Encode `tag` into a complete ID3v2 binary tag using default options for `version`.
+pub fn encode_id3v2(tag: Id3v2Tag, version: Id3v2Version) -> Vec<u8> fails { TagError } {
+    encode_id3v2_with_options(tag, Id3v2EncodeOptions.for_version(version))?
+}
+
+/// Encode `tag` into a complete ID3v2 binary tag using explicit `opts`.
+pub fn encode_id3v2_with_options(tag: Id3v2Tag, opts: Id3v2EncodeOptions) -> Vec<u8> fails { TagError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let per_frame_unsync: bool = opts.unsynchronisation && opts.version == .V24
+    for i in 0u64..tag.frames.len() {
+        if tag.frames.get_view(i) is .Some(f) {
+            encode_single_frame(mut body, f, opts.version, opts.encoding, per_frame_unsync)?
+        }
+    }
+    let body_vec: Vec<u8> = if opts.unsynchronisation && (opts.version == .V22 || opts.version == .V23) {
+        encode_unsync(body.view_of())
+    } else {
+        body.into_vec()
+    }
+    let tag_size: u64 = body_vec.len() + opts.padding
+    if tag_size > MAX_SYNCHSAFE_U32.to_u64() {
+        fail .InvalidInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + tag_size)
+    out.push_str("ID3")
+    out.push_byte(opts.version.minor())
+    out.push_byte(0u8)
+    out.push_byte(if opts.unsynchronisation { 0x80u8 } else { 0u8 })
+    out.push_u32_be(encode_synchsafe_u32(tag_size.to_u32())?)
+    out.push_bytes(body_vec.view_of())
+    for _ in 0u64..opts.padding {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}

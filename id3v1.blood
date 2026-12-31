@@ -1,0 +1,290 @@
+/// ID3v1, ID3v1.1, and ID3v1+ (Enhanced TAG+) parser, encoder, and complete 192-genre Winamp table.
+namespace audio_tags
+
+/// Fixed size of a standard ID3v1 / ID3v1.1 tag trailer in bytes.
+pub const ID3V1_TAG_SIZE: u64 = 128u64
+
+/// Fixed size of an ID3v1+ (`TAG+`) extended header preceding the 128-byte `TAG` trailer.
+pub const ID3V1_EXT_SIZE: u64 = 227u64
+
+/// Total number of standard ID3v1 + Winamp extended genres (`0..=191`).
+pub const ID3V1_GENRE_COUNT: u64 = 192u64
+
+/// Complete 192-entry ID3v1 (0..=79) + Winamp extended (80..=191) genre table.
+priv const ID3V1_GENRES: [str; 192] = [
+    // 0..=79: Original ID3v1 specification genres
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop",
+    "Jazz", "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap",
+    "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska", "Death Metal", "Pranks",
+    "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance",
+    "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "Alternative Rock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock",
+    "Ethnic", "Gothic", "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream",
+    "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle",
+    "Native US", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer", "Lo-Fi",
+    "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock",
+    // 80..=147: Winamp 1.91 extensions
+    "Folk", "Folk-Rock", "National Folk", "Swing", "Fast Fusion", "Bebop", "Latin", "Revival",
+    "Celtic", "Bluegrass", "Avantgarde", "Gothic Rock", "Progressive Rock", "Psychedelic Rock", "Symphonic Rock", "Slow Rock",
+    "Big Band", "Chorus", "Easy Listening", "Acoustic", "Humour", "Speech", "Chanson", "Opera",
+    "Chamber Music", "Sonata", "Symphony", "Booty Bass", "Primus", "Porn Groove", "Satire", "Slow Jam",
+    "Club", "Tango", "Samba", "Folklore", "Ballad", "Power Ballad", "Rhythmic Soul", "Freestyle",
+    "Duet", "Punk Rock", "Drum Solo", "Acapella", "Euro-House", "Dance Hall", "Goa", "Drum & Bass",
+    "Club-House", "Hardcore", "Terror", "Indie", "BritPop", "Negerpunk", "Polsk Punk", "Beat",
+    "Christian Gangsta", "Heavy Metal", "Black Metal", "Crossover", "Contemporary Christian", "Christian Rock", "Merengue", "Salsa",
+    "Thrash Metal", "Anime", "JPop", "SynthPop",
+    // 148..=191: Winamp 5.6 extensions
+    "Abstract", "Art Rock", "Baroque", "Bhangra", "Big Beat", "Breakbeat", "Chillout", "Downtempo",
+    "Dub", "EBM", "Eclectic", "Electro", "Electroclash", "Emo", "Experimental", "Garage",
+    "Global", "IDM", "Illbient", "Industro-Goth", "Jam Band", "Krautrock", "Leftfield", "Lounge",
+    "Math Rock", "New Romantic", "Nu-Breakz", "Post-Punk", "Post-Rock", "Psytrance", "Shoegaze", "Space Rock",
+    "Trop Rock", "World Music", "Neoclassical", "Audiobook", "Audio Theatre", "Neue Deutsche Welle", "Podcast", "Indie Rock",
+    "G-Funk", "Dubstep", "Garage Rock", "Psybient",
+]
+
+/// Look up the canonical ID3v1 / Winamp genre name for `id` (`0..=191`).
+pub fn id3v1_genre_name(id: u8) -> Option<str> {
+    let idx: u64 = id.to_u64()
+    if idx < ID3V1_GENRE_COUNT {
+        .Some(ID3V1_GENRES[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Look up the ID3v1 / Winamp genre index (`0..=191`) by case-insensitive ASCII name.
+pub fn id3v1_genre_id(name: str) -> Option<u8> {
+    for i in 0u64..ID3V1_GENRE_COUNT {
+        if std.text.eq_ignore_ascii_case(ID3V1_GENRES[i], name) {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Optional fields parsed from an ID3v1+ (`TAG+`) 227-byte extended block.
+@derive(Eq, Show)
+pub struct Id3v1Extended {
+    /// Track speed (`1` = slow, `2` = medium, `3` = fast, `4` = hardcore; `.None` when `0`).
+    pub speed: Option<u8>,
+    /// Free-form 30-byte extended genre string.
+    pub genre_str: str,
+    /// Real start time (`mmm:ss`).
+    pub start_time: str,
+    /// Real end time (`mmm:ss`).
+    pub end_time: str,
+}
+
+/// Parsed ID3v1 / ID3v1.1 (and optional ID3v1+ extended) metadata tag.
+@derive(Eq, Show)
+pub struct Id3v1Tag {
+    /// Track title (up to 30 Latin-1 chars, or 90 with `TAG+`).
+    pub title: str,
+    /// Track artist (up to 30 Latin-1 chars, or 90 with `TAG+`).
+    pub artist: str,
+    /// Album title (up to 30 Latin-1 chars, or 90 with `TAG+`).
+    pub album: str,
+    /// 4-character release year.
+    pub year: str,
+    /// Comment (up to 30 bytes in v1.0, 28 bytes in v1.1).
+    pub comment: str,
+    /// Track number when encoded as ID3v1.1 (`comment[28] == 0 && comment[29] != 0`).
+    pub track: Option<u8>,
+    /// Numeric ID3v1 / Winamp genre ID (`0..=191`, or `255` = unspecified).
+    pub genre_id: u8,
+    /// `true` when the tag uses ID3v1.1 track-number framing.
+    pub is_v1_1: bool,
+    /// Optional ID3v1+ extended block fields when a `TAG+` block preceded `TAG`.
+    pub extended: Option<Id3v1Extended>,
+}
+
+/// Construct an empty ID3v1 tag with `genre_id = 255` (unspecified).
+pub fn Id3v1Tag.new() -> Id3v1Tag {
+    Id3v1Tag {
+        title: "",
+        artist: "",
+        album: "",
+        year: "",
+        comment: "",
+        track: .None,
+        genre_id: 255u8,
+        is_v1_1: false,
+        extended: .None,
+    }
+}
+
+/// Resolve the human-readable genre name (preferring `TAG+` `genre_str` when non-empty).
+pub fn Id3v1Tag.genre(t: Id3v1Tag) -> Option<str> {
+    if t.extended is .Some(ext) {
+        if !ext.genre_str.is_empty() {
+            return .Some(ext.genre_str.clone())
+        }
+    }
+    id3v1_genre_name(t.genre_id)
+}
+
+/// Returns `true` if `data` ends with a 128-byte ID3v1 `TAG` trailer.
+@inline
+pub fn has_id3v1(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n < ID3V1_TAG_SIZE {
+        return false
+    }
+    let off: u64 = n - ID3V1_TAG_SIZE
+    data[off] == 0x54u8 && data[off + 1u64] == 0x41u8 && data[off + 2u64] == 0x47u8
+}
+
+/// Decode a fixed-width ID3v1 field: truncate at first NUL byte and strip trailing ASCII spaces.
+priv fn decode_v1_field(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    let end: u64 = std.bytes.find_byte(raw, 0u64, n, 0u8)
+    while end > 0u64 && raw[end - 1u64] == 0x20u8 {
+        end = end - 1u64
+    }
+    decode_latin1(raw[0u64..end])
+}
+
+/// Combine a base 30-byte ID3v1 field with an optional 60-byte `TAG+` continuation.
+priv fn decode_v1_field_ext(base: [u8], ext: [u8]) -> str {
+    let b_end: u64 = std.bytes.find_byte(base, 0u64, base.len(), 0u8)
+    let e_end: u64 = std.bytes.find_byte(ext, 0u64, ext.len(), 0u8)
+    if e_end == 0u64 {
+        return decode_v1_field(base)
+    }
+    while e_end > 0u64 && ext[e_end - 1u64] == 0x20u8 {
+        e_end = e_end - 1u64
+    }
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b_end + e_end)
+    if b_end > 0u64 {
+        combined.push_bytes(base[0u64..b_end])
+    }
+    if e_end > 0u64 {
+        combined.push_bytes(ext[0u64..e_end])
+    }
+    decode_latin1(combined.view_of())
+}
+
+/// Parse an ID3v1 / ID3v1.1 (and optional preceding `TAG+` extended) tag from the end of `data`.
+/// Accepts either a standalone 128-byte tag buffer or a full MP3/audio buffer with trailing `TAG`.
+pub fn parse_id3v1(data: [u8]) -> Id3v1Tag fails { TagError } {
+    let n: u64 = data.len()
+    if n < ID3V1_TAG_SIZE {
+        fail .NoTag
+    }
+    let tag_off: u64 = n - ID3V1_TAG_SIZE
+    let tag: [u8] = data[tag_off..n]
+    if tag[0u64] != 0x54u8 || tag[1u64] != 0x41u8 || tag[2u64] != 0x47u8 {
+        fail .NoTag
+    }
+
+    let has_ext: bool = false
+    let ext_off: u64 = 0u64
+    if n >= ID3V1_TAG_SIZE + ID3V1_EXT_SIZE {
+        ext_off = n - (ID3V1_TAG_SIZE + ID3V1_EXT_SIZE)
+        if data[ext_off] == 0x54u8
+            && data[ext_off + 1u64] == 0x41u8
+            && data[ext_off + 2u64] == 0x47u8
+            && data[ext_off + 3u64] == 0x2bu8
+        {
+            has_ext = true
+        }
+    }
+
+    let title: str = if has_ext {
+        decode_v1_field_ext(tag[3u64..33u64], data[(ext_off + 4u64)..(ext_off + 64u64)])
+    } else {
+        decode_v1_field(tag[3u64..33u64])
+    }
+    let artist: str = if has_ext {
+        decode_v1_field_ext(tag[33u64..63u64], data[(ext_off + 64u64)..(ext_off + 124u64)])
+    } else {
+        decode_v1_field(tag[33u64..63u64])
+    }
+    let album: str = if has_ext {
+        decode_v1_field_ext(tag[63u64..93u64], data[(ext_off + 124u64)..(ext_off + 184u64)])
+    } else {
+        decode_v1_field(tag[63u64..93u64])
+    }
+    let year: str = decode_v1_field(tag[93u64..97u64])
+
+    // ID3v1.1: byte 125 (comment[28]) == 0x00 and byte 126 (comment[29]) != 0x00 carries track number.
+    let is_v1_1: bool = tag[125u64] == 0u8 && tag[126u64] != 0u8
+    let track: Option<u8> = if is_v1_1 { .Some(tag[126u64]) } else { .None }
+    let comment: str = if is_v1_1 {
+        decode_v1_field(tag[97u64..125u64])
+    } else {
+        decode_v1_field(tag[97u64..127u64])
+    }
+    let genre_id: u8 = tag[127u64]
+
+    let extended: Option<Id3v1Extended> = if has_ext {
+        let xt: [u8] = data[ext_off..(ext_off + ID3V1_EXT_SIZE)]
+        let speed: Option<u8> = if xt[184u64] == 0u8 { .None } else { .Some(xt[184u64]) }
+        let genre_str: str = decode_v1_field(xt[185u64..215u64])
+        let start_time: str = decode_v1_field(xt[215u64..221u64])
+        let end_time: str = decode_v1_field(xt[221u64..227u64])
+        .Some(Id3v1Extended { speed, genre_str, start_time, end_time })
+    } else {
+        .None
+    }
+
+    Id3v1Tag {
+        title,
+        artist,
+        album,
+        year,
+        comment,
+        track,
+        genre_id,
+        is_v1_1,
+        extended,
+    }
+}
+
+/// Write `s` encoded as Latin-1 padded with NUL bytes to exactly `width` bytes.
+priv fn write_fixed_latin1(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let written: u64 = 0u64
+    if std.text.is_ascii(s) {
+        let sb: [u8] = s
+        let take: u64 = if sb.len() < width { sb.len() } else { width }
+        if take > 0u64 {
+            out.push_bytes(sb[0u64..take])
+            written = take
+        }
+    } else {
+        for c in s.chars() {
+            if written >= width {
+                break
+            }
+            out.push_byte((c & 0xffu32).to_u8())
+            written = written + 1u64
+        }
+    }
+    while written < width {
+        out.push_byte(0u8)
+        written = written + 1u64
+    }
+}
+
+/// Encode an [[Id3v1Tag]] into an exact 128-byte ID3v1 / ID3v1.1 binary tag.
+/// When `tag.track` is `.Some(n)` with `n != 0`, writes ID3v1.1 layout (28-byte comment + `0x00` + `n`).
+pub fn encode_id3v1(tag: Id3v1Tag) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ID3V1_TAG_SIZE)
+    out.push_str("TAG")
+    write_fixed_latin1(mut out, tag.title, 30u64)
+    write_fixed_latin1(mut out, tag.artist, 30u64)
+    write_fixed_latin1(mut out, tag.album, 30u64)
+    write_fixed_latin1(mut out, tag.year, 4u64)
+    match tag.track {
+        .Some(tr) if tr != 0u8 => {
+            write_fixed_latin1(mut out, tag.comment, 28u64)
+            out.push_byte(0u8)
+            out.push_byte(tr)
+        },
+        _ => {
+            write_fixed_latin1(mut out, tag.comment, 30u64)
+        },
+    }
+    out.push_byte(tag.genre_id)
+    out.into_vec()
+}

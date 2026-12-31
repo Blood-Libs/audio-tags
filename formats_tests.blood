@@ -1,0 +1,315 @@
+/// Unit and round-trip tests for Vorbis Comments, FLAC metadata blocks, Ogg Opus & Ogg Vorbis,
+/// MP4/M4A iTunes `ilst` atoms, APEv2 tags, and unified `read_metadata` auto-detection.
+namespace audio_tags
+
+test "vorbis: comment encode/decode, case-insensitive lookup, and multi-value fields" {
+    let vc: VorbisComment = VorbisComment.new("Blood-Libs audio_tags 0.1.0")
+    vc.add("TITLE", "Midnight Synth")
+    vc.add("Artist", "Cyber Wave")
+    vc.add("ARTIST", "Guest Vocalist")
+    vc.add("ALBUM", "Neon City")
+    vc.add("ALBUMARTIST", "Cyber Wave")
+    vc.add("DATE", "2026")
+    vc.add("TRACKNUMBER", "4")
+    vc.add("TRACKTOTAL", "10")
+    vc.add("DISCNUMBER", "1/2")
+    vc.add("GENRE", "Synthwave")
+    vc.add("BPM", "118")
+    vc.add("COMMENT", "Lossless master")
+
+    let enc: Vec<u8> = encode_vorbis_comment(vc, false)?
+    let dec: VorbisComment = parse_vorbis_comment(enc.view_of())?
+    assert dec.vendor == "Blood-Libs audio_tags 0.1.0"
+    assert dec.title() == .Some("Midnight Synth")
+    assert dec.artist() == .Some("Cyber Wave")
+    assert dec.get_all("artist") == ["Cyber Wave", "Guest Vocalist"]
+    assert dec.album() == .Some("Neon City")
+    assert dec.album_artist() == .Some("Cyber Wave")
+    assert dec.date() == .Some("2026")
+    assert dec.track_number() == .Some(4u32)
+    assert dec.track_total() == .Some(10u32)
+    assert dec.disc_number() == .Some(1u32)
+    assert dec.disc_total() == .Some(2u32)
+    assert dec.genre() == .Some("Synthwave")
+    assert dec.bpm() == .Some(118u32)
+    assert dec.comment() == .Some("Lossless master")
+}
+
+test "flac: STREAMINFO + VORBIS_COMMENT + PICTURE + PADDING round-trip" {
+    let si: FlacStreamInfo = FlacStreamInfo {
+        min_block_size: 4096u16,
+        max_block_size: 4096u16,
+        min_frame_size: 16u32,
+        max_frame_size: 16_384u32,
+        sample_rate: 96_000u32,
+        channels: 2u8,
+        bits_per_sample: 24u8,
+        total_samples: 28_800_000u64,
+        md5: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8],
+    }
+    let vc: VorbisComment = VorbisComment.new("libFLAC 1.4.3")
+    vc.add("TITLE", "Lossless Horizon")
+    vc.add("ARTIST", "HiRes Ensemble")
+    vc.add("ALBUM", "Studio Session")
+    vc.add("TRACKNUMBER", "2/8")
+    vc.add("GENRE", "Jazz")
+
+    let pic: FlacPicture = FlacPicture {
+        picture_type: .CoverFront,
+        mime_type: "image/png",
+        description: "Album Art",
+        width: 1000u32,
+        height: 1000u32,
+        color_depth: 24u32,
+        indexed_colors: 0u32,
+        data: [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8],
+    }
+    let meta: FlacMetadata = FlacMetadata {
+        stream_info: .Some(si),
+        vorbis_comment: .Some(move vc),
+        pictures: [move pic],
+        block_count: 4u64,
+        has_seektable: false,
+        has_cuesheet: false,
+        padding_bytes: 64u64,
+    }
+
+    let raw: Vec<u8> = encode_flac_metadata(meta)?
+    assert has_flac(raw.view_of())
+
+    let dec: FlacMetadata = parse_flac(raw.view_of())?
+    assert dec.block_count == 4u64
+    assert dec.padding_bytes == 64u64
+    let .Some(dsi) = dec.stream_info else { assert false; return () }
+    assert dsi.sample_rate == 96_000u32
+    assert dsi.channels == 2u8
+    assert dsi.bits_per_sample == 24u8
+    assert dsi.total_samples == 28_800_000u64
+    assert dsi.md5[15u64] == 16u8
+
+    let .Some(dvc) = dec.vorbis_comment else { assert false; return () }
+    assert dvc.title() == .Some("Lossless Horizon")
+    assert dvc.track_number() == .Some(2u32)
+    assert dvc.track_total() == .Some(8u32)
+
+    assert dec.pictures.len() == 1u64
+    assert dec.pictures[0u64].mime_type == "image/png"
+    assert dec.pictures[0u64].width == 1000u32
+    assert dec.pictures[0u64].data.len() == 6u64
+
+    // Unified read_metadata auto-detection
+    let um: AudioMetadata = read_metadata(raw.view_of())?
+    assert um.format == .Flac
+    assert um.title == .Some("Lossless Horizon")
+    assert um.artist == .Some("HiRes Ensemble")
+    assert um.pictures.len() == 1u64
+}
+
+test "ogg: Ogg Opus (OpusTags) and Ogg Vorbis (\\x03vorbis) including multi-page reassembly" {
+    let vc_opus: VorbisComment = VorbisComment.new("libopus 1.5")
+    vc_opus.add("TITLE", "Opus Signal")
+    vc_opus.add("ARTIST", "Xiph Lab")
+    vc_opus.add("ALBUM", "Low Latency")
+    vc_opus.add("GENRE", "Electronic")
+    // Add a long comment (> 600 bytes) to span multiple Ogg lacing segments cleanly
+    let long_note: str = std.text.with_capacity(700u64)
+    for _ in 0u64..70u64 {
+        long_note.push("0123456789")
+    }
+    vc_opus.add("COMMENT", long_note)
+
+    let opus_bytes: Vec<u8> = encode_ogg_opus_headers(2u8, 48_000u32, 312u16, vc_opus)?
+    assert has_ogg(opus_bytes.view_of())
+    assert detect_format(opus_bytes.view_of()) == .Some(.OggOpus)
+
+    let opus: OggMetadata = parse_ogg_tags(opus_bytes.view_of())?
+    assert opus.codec == .Opus
+    assert opus.channels == 2u8
+    assert opus.sample_rate == 48_000u32
+    assert opus.pre_skip == 312u16
+    assert opus.comment.title() == .Some("Opus Signal")
+    assert opus.comment.comment() == .Some(long_note)
+
+    let um_opus: AudioMetadata = read_metadata(opus_bytes.view_of())?
+    assert um_opus.format == .OggOpus
+    assert um_opus.title == .Some("Opus Signal")
+
+    // Ogg Vorbis
+    let vc_vorb: VorbisComment = VorbisComment.new("libvorbis 1.3.7")
+    vc_vorb.add("TITLE", "Vorbis Echo")
+    vc_vorb.add("ARTIST", "Open Audio")
+    vc_vorb.add("TRACKNUMBER", "5")
+    let vorb_bytes: Vec<u8> = encode_ogg_vorbis_headers(2u8, 44_100u32, vc_vorb)?
+    assert detect_format(vorb_bytes.view_of()) == .Some(.OggVorbis)
+    let vorb: OggMetadata = parse_ogg_tags(vorb_bytes.view_of())?
+    assert vorb.codec == .Vorbis
+    assert vorb.sample_rate == 44_100u32
+    assert vorb.comment.title() == .Some("Vorbis Echo")
+
+    let um_vorb: AudioMetadata = read_metadata(vorb_bytes.view_of())?
+    assert um_vorb.format == .OggVorbis
+    assert um_vorb.track == .Some(5u32)
+}
+
+test "mp4: iTunes ilst atoms (text, trkn, disk, tmpo, covr, freeform ----) round-trip" {
+    let tags: Mp4Tags = Mp4Tags.new()
+    tags.title = .Some("Solaris")
+    tags.artist = .Some("Helios")
+    tags.album_artist = .Some("Helios Project")
+    tags.album = .Some("Orbital Drift")
+    tags.year = .Some("2025")
+    tags.genre = .Some("Ambient")
+    tags.comment = .Some("Apple Digital Master")
+    tags.composer = .Some("K. Sato")
+    tags.track = .Some(7u16)
+    tags.total_tracks = .Some(14u16)
+    tags.disc = .Some(2u16)
+    tags.total_discs = .Some(2u16)
+    tags.bpm = .Some(96u16)
+    tags.compilation = .Some(false)
+    tags.artworks.push(Mp4Artwork {
+        mime_type: "image/jpeg",
+        data_type: 13u32,
+        data: [0xffu8, 0xd8u8, 0xffu8, 0xd9u8],
+    })
+    tags.freeforms.push(Mp4Freeform {
+        mean: "com.apple.iTunes",
+        name: "MusicBrainz Track Id",
+        value: "11111111-2222-3333-4444-555555555555",
+        raw: Vec.new<u8>(),
+        data_type: 1u32,
+    })
+
+    let encoded: Vec<u8> = encode_mp4_tags(tags)?
+    assert has_mp4(encoded.view_of())
+    assert detect_format(encoded.view_of()) == .Some(.Mp4)
+
+    let dec: Mp4Tags = parse_mp4_tags(encoded.view_of())?
+    assert dec.major_brand == "M4A "
+    assert dec.title == .Some("Solaris")
+    assert dec.artist == .Some("Helios")
+    assert dec.album_artist == .Some("Helios Project")
+    assert dec.album == .Some("Orbital Drift")
+    assert dec.year == .Some("2025")
+    assert dec.genre == .Some("Ambient")
+    assert dec.comment == .Some("Apple Digital Master")
+    assert dec.composer == .Some("K. Sato")
+    assert dec.track == .Some(7u16)
+    assert dec.total_tracks == .Some(14u16)
+    assert dec.disc == .Some(2u16)
+    assert dec.total_discs == .Some(2u16)
+    assert dec.bpm == .Some(96u16)
+    assert dec.compilation == .Some(false)
+    assert dec.artworks.len() == 1u64
+    assert dec.artworks[0u64].mime_type == "image/jpeg"
+    assert dec.freeforms.len() == 1u64
+    assert dec.freeforms[0u64].mean == "com.apple.iTunes"
+    assert dec.freeforms[0u64].name == "MusicBrainz Track Id"
+    assert dec.freeforms[0u64].value == "11111111-2222-3333-4444-555555555555"
+
+    let um: AudioMetadata = read_metadata(encoded.view_of())?
+    assert um.format == .Mp4
+    assert um.title == .Some("Solaris")
+    assert um.track == .Some(7u32)
+    assert um.bpm == .Some(96u32)
+    assert um.pictures.len() == 1u64
+}
+
+test "mp4: 64-bit largesize box, size-0 box, and malformed box rejection" {
+    // Construct a minimal ftyp box with size=1 (64-bit largesize = 24) + moov with size=0 (open-ended)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_u32_be(1u32) // largesize sentinel
+    buf.push_str("ftyp")
+    buf.push_u64_be(24u64)
+    buf.push_str("mp42")
+    buf.push_u32_be(0u32)
+    // size=0 moov box (empty payload extending to EOF)
+    buf.push_u32_be(0u32)
+    buf.push_str("moov")
+
+    let parsed: Mp4Tags = parse_mp4_tags(buf.view_of())?
+    assert parsed.major_brand == "mp42"
+
+    // Malformed box size = 4 (< 8) must fail cleanly without infinite loop
+    let bad: [u8; 16] = [
+        0u8, 0u8, 0u8, 4u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r_bad: Result<Mp4Tags, TagError> = try parse_mp4_tags(bad)
+    assert r_bad.is_err()
+}
+
+test "apev2: header+footer, footer-only, binary items, and footer before ID3v1" {
+    let ape: ApeTag = ApeTag.new()
+    ape.add_text("Title", "Monkey Audio Track")
+    ape.add_text("Artist", "Lossless Band")
+    ape.add_text("Album", "APE Archive")
+    ape.add_text("Year", "2024")
+    ape.add_text("Track", "6/11")
+    ape.add_text("Genre", "Progressive Rock")
+    ape.add_binary("Cover Art (Front)", [0x63u8, 0x6fu8, 0x76u8, 0x65u8, 0x72u8, 0x00u8, 0xffu8, 0xd8u8])
+
+    // With header + footer
+    let full: Vec<u8> = encode_apev2(ape, true)?
+    assert has_apev2(full.view_of())
+    let d1: ApeTag = parse_apev2(full.view_of())?
+    assert d1.version == 2000u32
+    assert d1.has_header && d1.has_footer
+    assert d1.title() == .Some("Monkey Audio Track")
+    assert d1.artist() == .Some("Lossless Band")
+    assert d1.track() == .Some(6u32)
+    assert d1.total_tracks() == .Some(11u32)
+    let .Some(cov) = d1.get("cover art (front)") else { assert false; return () }
+    assert cov.item_type == .Binary
+    assert cov.as_str().is_none()
+    assert cov.value.len() == 8u64
+
+    // Footer-only placed right before a trailing 128-byte ID3v1 tag
+    let footer_only: Vec<u8> = encode_apev2(ape, false)?
+    let v1: Id3v1Tag = Id3v1Tag.new()
+    v1.title = "Fallback V1 Title"
+    let v1_bytes: Vec<u8> = encode_id3v1(v1)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(footer_only.len() + v1_bytes.len() + 16u64)
+    for _ in 0u64..16u64 { combined.push_byte(0x55u8) }
+    combined.push_bytes(footer_only.view_of())
+    combined.push_bytes(v1_bytes.view_of())
+
+    assert detect_format(combined.view_of()) == .Some(.ApeV2)
+    let um: AudioMetadata = read_metadata(combined.view_of())?
+    assert um.format == .ApeV2
+    assert um.title == .Some("Monkey Audio Track")
+    assert um.id3v1.is_some()
+
+    // Forbidden APEv2 key rejected by encoder
+    let bad_ape: ApeTag = ApeTag.new()
+    bad_ape.add_text("ID3", "forbidden")
+    let r_forbid: Result<Vec<u8>, TagError> = try encode_apev2(bad_ape, false)
+    assert r_forbid == .Err(.InvalidInput)
+}
+
+test "unified: read_metadata auto-detects ID3v2+ID3v1, ID3v1-only, and rejects unknown bytes" {
+    let v2: Id3v2Tag = Id3v2Tag.new(.V24)
+    v2.set_text("TIT2", "Unified Title")
+    v2.set_text("TPE1", "Unified Artist")
+    let v2_bytes: Vec<u8> = encode_id3v2(v2, .V24)?
+    let v1: Id3v1Tag = Id3v1Tag.new()
+    v1.title = "V1 Backup"
+    let v1_bytes: Vec<u8> = encode_id3v1(v1)
+
+    let both: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v2_bytes.len() + v1_bytes.len())
+    both.push_bytes(v2_bytes.view_of())
+    both.push_bytes(v1_bytes.view_of())
+    let m_both: AudioMetadata = read_metadata(both.view_of())?
+    assert m_both.format == .Id3v2
+    assert m_both.title == .Some("Unified Title")
+    assert m_both.id3v2.is_some()
+    assert m_both.id3v1.is_some()
+
+    let m_v1: AudioMetadata = read_metadata(v1_bytes.view_of())?
+    assert m_v1.format == .Id3v1
+    assert m_v1.title == .Some("V1 Backup")
+
+    assert detect_format([0x01u8, 0x02u8, 0x03u8]).is_none()
+    let r_none: Result<AudioMetadata, TagError> = try read_metadata([0x01u8, 0x02u8, 0x03u8])
+    assert r_none == .Err(.NoTag)
+}

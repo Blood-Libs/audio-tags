@@ -1,0 +1,88 @@
+/// Error diagnostics and anti-DoS parsing limits for `audio_tags`.
+namespace audio_tags
+
+/// Unsupported feature discriminator codes carried by [[TagError.UnsupportedFeature]].
+pub const FEATURE_ID3V22_COMPRESSION: u8 = 1u8
+pub const FEATURE_FRAME_COMPRESSION: u8 = 2u8
+pub const FEATURE_FRAME_ENCRYPTION: u8 = 3u8
+pub const FEATURE_GROUPING_IDENTITY: u8 = 4u8
+pub const FEATURE_V22_PICTURE_FORMAT: u8 = 5u8
+
+/// Unified zero-allocation error type for all `audio_tags` parsers and encoders.
+@derive(Copy, Eq, Show)
+pub enum TagError {
+    /// No recognized audio metadata tag was present in the input bytes.
+    NoTag,
+    /// Input ended before the expected `needed` bytes were available (`available` remained).
+    Truncated { pub needed: u64, pub available: u64 },
+    /// Container or tag magic signature did not match the requested format.
+    InvalidMagic,
+    /// Tag format version (`major.minor`) is not supported.
+    UnsupportedVersion { pub major: u8, pub minor: u8 },
+    /// Tag uses an unsupported optional feature (compression, encryption, etc.).
+    UnsupportedFeature { pub code: u8 },
+    /// Tag or container header was structurally invalid at byte offset `at`.
+    MalformedHeader { pub at: u64 },
+    /// Frame, atom, block, or item payload was structurally invalid at byte offset `at`.
+    MalformedFrame { pub at: u64 },
+    /// Synchsafe integer had a high bit (`0x80`) set at byte offset `at`.
+    InvalidSynchsafe { pub at: u64 },
+    /// ID3v2 text encoding byte was outside `0..=3`.
+    InvalidEncoding { pub byte: u8 },
+    /// Invalid UTF-8 byte sequence at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Invalid UTF-16 BOM or unpaired surrogate code unit at byte offset `at`.
+    InvalidUtf16 { pub at: u64 },
+    /// Input exceeded a configured anti-DoS bound (`limit`).
+    LimitExceeded { pub limit: u64 },
+    /// Caller supplied an invalid value to an encoder (e.g. bad frame ID, size overflow, forbidden APE key).
+    InvalidInput,
+}
+
+/// Format a [[TagError]] into a human-readable diagnostic message.
+pub fn TagError.format(e: TagError) -> str {
+    match e {
+        .NoTag => "no audio metadata tag found",
+        .Truncated { needed, available } => "truncated input: needed ${needed} bytes, available ${available}",
+        .InvalidMagic => "invalid audio metadata magic signature",
+        .UnsupportedVersion { major, minor } => "unsupported tag version ${major}.${minor}",
+        .UnsupportedFeature { code } => "unsupported tag feature (code ${code})",
+        .MalformedHeader { at } => "malformed tag header at byte offset ${at}",
+        .MalformedFrame { at } => "malformed frame or metadata block at byte offset ${at}",
+        .InvalidSynchsafe { at } => "invalid synchsafe integer at byte offset ${at}",
+        .InvalidEncoding { byte } => "invalid ID3v2 text encoding byte ${byte} (expected 0..=3)",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .InvalidUtf16 { at } => "invalid UTF-16 sequence at byte offset ${at}",
+        .LimitExceeded { limit } => "metadata structure exceeded anti-DoS limit (${limit})",
+        .InvalidInput => "invalid input supplied to tag encoder",
+    }
+}
+
+/// Defensive bounds enforced by parsers against malformed or hostile metadata inputs.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    /// Maximum total tag/metadata section byte size accepted (default: 16 MiB).
+    pub max_tag_bytes: u64 = 16_777_216u64,
+    /// Maximum number of frames in an ID3v2 tag or nested chapter/CTOC (default: 4096).
+    pub max_frames: u64 = 4_096u64,
+    /// Maximum nesting depth for recursive structures (CHAP/CTOC, MP4 boxes; default: 8).
+    pub max_nesting_depth: u64 = 8u64,
+    /// Maximum number of items/fields in Vorbis, MP4, FLAC, or APEv2 (default: 4096).
+    pub max_items: u64 = 4_096u64,
+    /// Maximum byte size of an embedded picture payload (default: 16 MiB).
+    pub max_picture_bytes: u64 = 16_777_216u64,
+    /// Maximum number of Ogg pages walked while collecting header packets (default: 256).
+    pub max_ogg_pages: u64 = 256u64,
+}
+
+/// Construct default [[ParseLimits]].
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_tag_bytes: 16_777_216u64,
+        max_frames: 4_096u64,
+        max_nesting_depth: 8u64,
+        max_items: 4_096u64,
+        max_picture_bytes: 16_777_216u64,
+        max_ogg_pages: 256u64,
+    }
+}

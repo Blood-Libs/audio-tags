@@ -1,0 +1,355 @@
+/// Unified auto-detecting audio metadata facade across ID3v2, ID3v1, FLAC, Ogg Opus, Ogg Vorbis, MP4/M4A, and APEv2.
+namespace audio_tags
+
+/// Detected primary metadata container format.
+@derive(Copy, Eq, Show)
+pub enum TagFormat {
+    Id3v2,
+    Id3v1,
+    Flac,
+    OggOpus,
+    OggVorbis,
+    Mp4,
+    ApeV2,
+}
+
+/// Format-agnostic metadata summary alongside the parsed format-specific payload.
+@derive(Eq, Show)
+pub struct AudioMetadata {
+    pub format: TagFormat,
+    pub title: Option<str>,
+    pub artist: Option<str>,
+    pub album: Option<str>,
+    pub album_artist: Option<str>,
+    pub year: Option<str>,
+    pub track: Option<u32>,
+    pub total_tracks: Option<u32>,
+    pub disc: Option<u32>,
+    pub total_discs: Option<u32>,
+    pub genre: Option<str>,
+    pub comment: Option<str>,
+    pub bpm: Option<u32>,
+    pub pictures: Vec<Picture>,
+    pub id3v2: Option<Id3v2Tag>,
+    pub id3v1: Option<Id3v1Tag>,
+    pub vorbis: Option<VorbisComment>,
+    pub mp4: Option<Mp4Tags>,
+    pub apev2: Option<ApeTag>,
+}
+
+/// Inspect magic headers and trailers to identify the primary metadata format in `data`.
+pub fn detect_format(data: [u8]) -> Option<TagFormat> {
+    if has_id3v2(data) {
+        return .Some(.Id3v2)
+    }
+    if has_flac(data) {
+        return .Some(.Flac)
+    }
+    if has_ogg(data) {
+        // Peek BOS packet for OpusHead vs \x01vorbis if segment table fits
+        let seg_count: u64 = data[26u64].to_u64()
+        let body_start: u64 = 27u64 + seg_count
+        if body_start + 8u64 <= data.len()
+            && data[body_start] == 0x4fu8 && data[body_start + 1u64] == 0x70u8
+            && data[body_start + 2u64] == 0x75u8 && data[body_start + 3u64] == 0x73u8
+        {
+            return .Some(.OggOpus)
+        }
+        return .Some(.OggVorbis)
+    }
+    if has_mp4(data) {
+        return .Some(.Mp4)
+    }
+    if has_apev2(data) {
+        return .Some(.ApeV2)
+    }
+    if has_id3v1(data) {
+        return .Some(.Id3v1)
+    }
+    .None
+}
+
+priv fn non_empty_opt(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+/// Auto-detect and parse audio metadata from `data` using default [[ParseLimits]].
+pub fn read_metadata(data: [u8]) -> AudioMetadata fails { TagError } {
+    read_metadata_with_limits(data, ParseLimits.default())?
+}
+
+/// Auto-detect and parse audio metadata from `data` enforcing `limits`.
+pub fn read_metadata_with_limits(data: [u8], limits: ParseLimits) -> AudioMetadata fails { TagError } {
+    if has_id3v2(data) {
+        let v2: Id3v2Tag = parse_id3v2_with_limits(data, limits)?
+        let v1_opt: Option<Id3v1Tag> = if has_id3v1(data) {
+            (try parse_id3v1(data)).ok()
+        } else {
+            .None
+        }
+        let year_str: Option<str> = match v2.text_for_id("TDRC") {
+            .Some(s) => .Some(s),
+            .None => v2.text_for_id("TYER"),
+        }
+        let comment_str: Option<str> = {
+            let cs: Vec<Comment> = v2.comments()
+            if cs.get_view(0u64) is .Some(c) { .Some(c.text.clone()) } else { .None }
+        }
+        let title: Option<str> = v2.title()
+        let artist: Option<str> = v2.artist()
+        let album: Option<str> = v2.album()
+        let album_artist: Option<str> = v2.album_artist()
+        let track: Option<u32> = v2.track()
+        let total_tracks: Option<u32> = v2.total_tracks()
+        let disc: Option<u32> = v2.disc()
+        let total_discs: Option<u32> = v2.total_discs()
+        let genre: Option<str> = v2.genre_parsed()
+        let bpm: Option<u32> = v2.bpm()
+        let pictures: Vec<Picture> = v2.pictures()
+        return AudioMetadata {
+            format: .Id3v2,
+            title,
+            artist,
+            album,
+            album_artist,
+            year: year_str,
+            track,
+            total_tracks,
+            disc,
+            total_discs,
+            genre,
+            comment: comment_str,
+            bpm,
+            pictures: move pictures,
+            id3v2: .Some(move v2),
+            id3v1: move v1_opt,
+            vorbis: .None,
+            mp4: .None,
+            apev2: .None,
+        }
+    }
+
+    if has_flac(data) {
+        let flac: FlacMetadata = parse_flac_with_limits(data, limits)?
+        let pics: Vec<Picture> = Vec.with_capacity<Picture>(flac.pictures.len())
+        for i in 0u64..flac.pictures.len() {
+            if flac.pictures.get_view(i) is .Some(fp) {
+                pics.push(Picture {
+                    mime_type: fp.mime_type.clone(),
+                    picture_type: fp.picture_type,
+                    description: fp.description.clone(),
+                    data: fp.data.clone(),
+                })
+            }
+        }
+        let title: Option<str> = .None
+        let artist: Option<str> = .None
+        let album: Option<str> = .None
+        let album_artist: Option<str> = .None
+        let year: Option<str> = .None
+        let track: Option<u32> = .None
+        let total_tracks: Option<u32> = .None
+        let disc: Option<u32> = .None
+        let total_discs: Option<u32> = .None
+        let genre: Option<str> = .None
+        let comment: Option<str> = .None
+        let bpm: Option<u32> = .None
+        if flac.vorbis_comment is .Some(vc) {
+            title = vc.title()
+            artist = vc.artist()
+            album = vc.album()
+            album_artist = vc.album_artist()
+            year = vc.date()
+            track = vc.track_number()
+            total_tracks = vc.track_total()
+            disc = vc.disc_number()
+            total_discs = vc.disc_total()
+            genre = vc.genre()
+            comment = vc.comment()
+            bpm = vc.bpm()
+        }
+        return AudioMetadata {
+            format: .Flac,
+            title,
+            artist,
+            album,
+            album_artist,
+            year,
+            track,
+            total_tracks,
+            disc,
+            total_discs,
+            genre,
+            comment,
+            bpm,
+            pictures: move pics,
+            id3v2: .None,
+            id3v1: .None,
+            vorbis: move flac.vorbis_comment,
+            mp4: .None,
+            apev2: .None,
+        }
+    }
+
+    if has_ogg(data) {
+        let ogg: OggMetadata = parse_ogg_tags_with_limits(data, limits)?
+        let fmt: TagFormat = match ogg.codec {
+            .Opus => .OggOpus,
+            .Vorbis => .OggVorbis,
+        }
+        let title: Option<str> = ogg.comment.title()
+        let artist: Option<str> = ogg.comment.artist()
+        let album: Option<str> = ogg.comment.album()
+        let album_artist: Option<str> = ogg.comment.album_artist()
+        let year: Option<str> = ogg.comment.date()
+        let track: Option<u32> = ogg.comment.track_number()
+        let total_tracks: Option<u32> = ogg.comment.track_total()
+        let disc: Option<u32> = ogg.comment.disc_number()
+        let total_discs: Option<u32> = ogg.comment.disc_total()
+        let genre: Option<str> = ogg.comment.genre()
+        let comment: Option<str> = ogg.comment.comment()
+        let bpm: Option<u32> = ogg.comment.bpm()
+        return AudioMetadata {
+            format: fmt,
+            title,
+            artist,
+            album,
+            album_artist,
+            year,
+            track,
+            total_tracks,
+            disc,
+            total_discs,
+            genre,
+            comment,
+            bpm,
+            pictures: Vec.new<Picture>(),
+            id3v2: .None,
+            id3v1: .None,
+            vorbis: .Some(move ogg.comment),
+            mp4: .None,
+            apev2: .None,
+        }
+    }
+
+    if has_mp4(data) {
+        let mp4: Mp4Tags = parse_mp4_tags_with_limits(data, limits)?
+        let pics: Vec<Picture> = Vec.with_capacity<Picture>(mp4.artworks.len())
+        for i in 0u64..mp4.artworks.len() {
+            if mp4.artworks.get_view(i) is .Some(art) {
+                pics.push(Picture {
+                    mime_type: art.mime_type.clone(),
+                    picture_type: .CoverFront,
+                    description: "",
+                    data: art.data.clone(),
+                })
+            }
+        }
+        let title: Option<str> = mp4.title.clone()
+        let artist: Option<str> = mp4.artist.clone()
+        let album: Option<str> = mp4.album.clone()
+        let album_artist: Option<str> = mp4.album_artist.clone()
+        let year: Option<str> = mp4.year.clone()
+        let track: Option<u32> = match mp4.track { .Some(v) => .Some(v.to_u32()), .None => .None }
+        let total_tracks: Option<u32> = match mp4.total_tracks { .Some(v) => .Some(v.to_u32()), .None => .None }
+        let disc: Option<u32> = match mp4.disc { .Some(v) => .Some(v.to_u32()), .None => .None }
+        let total_discs: Option<u32> = match mp4.total_discs { .Some(v) => .Some(v.to_u32()), .None => .None }
+        let genre: Option<str> = mp4.genre.clone()
+        let comment: Option<str> = mp4.comment.clone()
+        let bpm: Option<u32> = match mp4.bpm { .Some(v) => .Some(v.to_u32()), .None => .None }
+        return AudioMetadata {
+            format: .Mp4,
+            title,
+            artist,
+            album,
+            album_artist,
+            year,
+            track,
+            total_tracks,
+            disc,
+            total_discs,
+            genre,
+            comment,
+            bpm,
+            pictures: move pics,
+            id3v2: .None,
+            id3v1: .None,
+            vorbis: .None,
+            mp4: .Some(move mp4),
+            apev2: .None,
+        }
+    }
+
+    if has_apev2(data) {
+        let ape: ApeTag = parse_apev2_with_limits(data, limits)?
+        let v1_opt: Option<Id3v1Tag> = if has_id3v1(data) {
+            (try parse_id3v1(data)).ok()
+        } else {
+            .None
+        }
+        let title: Option<str> = ape.title()
+        let artist: Option<str> = ape.artist()
+        let album: Option<str> = ape.album()
+        let album_artist: Option<str> = ape.album_artist()
+        let year: Option<str> = ape.year()
+        let track: Option<u32> = ape.track()
+        let total_tracks: Option<u32> = ape.total_tracks()
+        let genre: Option<str> = ape.genre()
+        let comment: Option<str> = ape.comment()
+        return AudioMetadata {
+            format: .ApeV2,
+            title,
+            artist,
+            album,
+            album_artist,
+            year,
+            track,
+            total_tracks,
+            disc: .None,
+            total_discs: .None,
+            genre,
+            comment,
+            bpm: .None,
+            pictures: Vec.new<Picture>(),
+            id3v2: .None,
+            id3v1: move v1_opt,
+            vorbis: .None,
+            mp4: .None,
+            apev2: .Some(move ape),
+        }
+    }
+
+    if has_id3v1(data) {
+        let v1: Id3v1Tag = parse_id3v1(data)?
+        let title: Option<str> = non_empty_opt(v1.title)
+        let artist: Option<str> = non_empty_opt(v1.artist)
+        let album: Option<str> = non_empty_opt(v1.album)
+        let year: Option<str> = non_empty_opt(v1.year)
+        let track: Option<u32> = match v1.track { .Some(tr) => .Some(tr.to_u32()), .None => .None }
+        let genre: Option<str> = v1.genre()
+        let comment: Option<str> = non_empty_opt(v1.comment)
+        return AudioMetadata {
+            format: .Id3v1,
+            title,
+            artist,
+            album,
+            album_artist: .None,
+            year,
+            track,
+            total_tracks: .None,
+            disc: .None,
+            total_discs: .None,
+            genre,
+            comment,
+            bpm: .None,
+            pictures: Vec.new<Picture>(),
+            id3v2: .None,
+            id3v1: .Some(move v1),
+            vorbis: .None,
+            mp4: .None,
+            apev2: .None,
+        }
+    }
+
+    fail .NoTag
+}

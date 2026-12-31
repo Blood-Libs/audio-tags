@@ -1,0 +1,170 @@
+/// `std.Tape` property tests, arbitrary-byte fuzz safety tests, and zero-allocation budget checks.
+namespace audio_tags
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_primitives() -> bool fails { TagError } {
+    let ss: u32 = encode_synchsafe_u32(0x0123_4567u32)?
+    let back: u32 = decode_synchsafe_u32(ss)
+    let clean: [u8; 8] = [0x49u8, 0x44u8, 0x33u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let uns: bool = has_unsync_sequences(clean)
+    let d1: Option<u64> = find_delim(.Utf8, [0x61u8, 0x62u8, 0x00u8, 0x63u8], 0u64)
+    let d2: Option<u64> = find_delim(.Utf16, [0x41u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8, 0x00u8], 0u64)
+    let s_lat: str = decode_latin1("image/jpeg")
+    let s_u16: str = decode_utf16_bom([0xffu8, 0xfeu8, 0x48u8, 0x00u8, 0x69u8, 0x00u8])?
+    back == 0x0123_4567u32
+        && !uns
+        && d1 == .Some(2u64)
+        && d2 == .Some(2u64)
+        && s_lat == "image/jpeg"
+        && s_u16 == "Hi"
+        && !has_id3v1(clean)
+        && !has_flac(clean)
+        && !has_ogg(clean)
+        && !has_mp4(clean)
+        && !has_apev2(clean)
+}
+
+test "budget: synchsafe, unsync scan, delimiter search, and short SSO decoders execute with 0 heap allocs" {
+    assert zero_alloc_hot_primitives()?
+}
+
+priv fn draw_ascii_str(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let span: u64 = max_len - min_len + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        // Printable ASCII 0x20..=0x7E excluding '/' (0x2F)
+        let ch: u8 = (0x20u64 + t.pick(95u64)).to_u8()
+        out.push_byte(if ch == 0x2fu8 { 0x2du8 } else { ch })
+    }
+    out.into_str_lossy()
+}
+
+priv fn draw_random_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+test "tape: synchsafe u32 round-trip across 28-bit domain" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let val: u32 = t.pick(0x1000_0000u64).to_u32()
+    let enc: u32 = encode_synchsafe_u32(val)?
+    assert (enc & 0x8080_8080u32) == 0u32
+    assert decode_synchsafe_u32(enc) == val
+}
+
+test "tape: unsynchronisation encode -> decode is exact bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(64u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        // Bias heavily toward 0xFF, 0x00, 0xE0..0xFF to stress edge transitions
+        let kind: u64 = t.pick(4u64)
+        let b: u8 = match kind {
+            0u64 => 0xffu8,
+            1u64 => 0x00u8,
+            2u64 => (0xe0u64 + t.pick(32u64)).to_u8(),
+            _ => t.pick(256u64).to_u8(),
+        }
+        raw.push(b)
+    }
+    let enc: Vec<u8> = encode_unsync(raw.view_of())
+    let dec: Vec<u8> = decode_unsync(enc.view_of())
+    assert dec == raw
+}
+
+test "tape: UTF-16 LE BOM and UTF-16BE round-trip across BMP and astral scalars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(24u64)
+    let s: str = std.text.with_capacity(count * 3u64)
+    for _ in 0u64..count {
+        let bucket: u64 = t.pick(4u64)
+        let cp: u32 = match bucket {
+            0u64 => (0x20u64 + t.pick(95u64)).to_u32(),      // ASCII
+            1u64 => (0x00a0u64 + t.pick(96u64)).to_u32(),    // Latin-1 supplement
+            2u64 => (0x3041u64 + t.pick(80u64)).to_u32(),    // Hiragana BMP 3-byte
+            _ => (0x1f300u64 + t.pick(256u64)).to_u32(),     // Emoji astral (surrogate pair)
+        }
+        s.push_scalar(cp)
+    }
+    let u16_bom: Vec<u8> = encode_text(.Utf16, s)
+    assert decode_text(.Utf16, u16_bom.view_of())? == s
+    let u16_be: Vec<u8> = encode_text(.Utf16Be, s)
+    assert decode_text(.Utf16Be, u16_be.view_of())? == s
+}
+
+test "tape: ID3v2.3 and ID3v2.4 encode -> parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: Id3v2Version = if t.pick(2u64) == 0u64 { .V23 } else { .V24 }
+    let unsync: bool = t.pick(2u64) == 1u64
+    let title: str = draw_ascii_str(mut t, 1u64, 32u64)
+    let artist: str = draw_ascii_str(mut t, 1u64, 24u64)
+    let track_n: u32 = (1u64 + t.pick(99u64)).to_u32()
+    let total_n: u32 = track_n + t.pick(20u64).to_u32()
+    let pic_bytes: Vec<u8> = draw_random_bytes(mut t, 48u64)
+
+    let tag: Id3v2Tag = Id3v2Tag.new(ver)
+    tag.set_text("TIT2", title)
+    tag.set_text("TPE1", artist)
+    tag.set_text("TRCK", "${track_n}/${total_n}")
+    tag.push_frame(Frame.with_content("APIC", .Picture(Picture {
+        mime_type: "image/jpeg",
+        picture_type: .CoverFront,
+        description: "art",
+        data: pic_bytes.clone(),
+    })))
+
+    let opts: Id3v2EncodeOptions = Id3v2EncodeOptions {
+        version: ver,
+        encoding: if ver == .V24 { .Utf8 } else { .Utf16 },
+        unsynchronisation: unsync,
+        padding: t.pick(16u64),
+    }
+    let encoded: Vec<u8> = encode_id3v2_with_options(tag, opts)?
+    let decoded: Id3v2Tag = parse_id3v2(encoded.view_of())?
+    assert decoded.version == ver
+    assert decoded.title() == .Some(title)
+    assert decoded.artist() == .Some(artist)
+    assert decoded.track() == .Some(track_n)
+    assert decoded.total_tracks() == .Some(total_n)
+    let pics: Vec<Picture> = decoded.pictures()
+    assert pics.len() == 1u64
+    assert pics[0u64].data == pic_bytes
+}
+
+test "tape: arbitrary byte fuzz never traps across all format parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Prefix with random or real magic header to penetrate deeper into every parser
+    let magic_pick: u64 = t.pick(7u64)
+    let payload: Vec<u8> = draw_random_bytes(mut t, 96u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 16u64)
+    match magic_pick {
+        0u64 => buf.push_str("ID3"),
+        1u64 => buf.push_str("fLaC"),
+        2u64 => buf.push_str("OggS"),
+        3u64 => {
+            buf.push_u32_be(12u32)
+            buf.push_str("ftyp")
+            buf.push_str("M4A ")
+        },
+        4u64 => buf.push_str("APETAGEX"),
+        5u64 => buf.push_str("TAG"),
+        _ => (),
+    }
+    buf.push_bytes(payload.view_of())
+    let view_b: [u8] = buf.view_of()
+
+    let _ = try parse_id3v1(view_b)
+    let _ = try parse_id3v2(view_b)
+    let _ = try parse_vorbis_comment(view_b)
+    let _ = try parse_flac(view_b)
+    let _ = try parse_ogg_tags(view_b)
+    let _ = try parse_mp4_tags(view_b)
+    let _ = try parse_apev2(view_b)
+    let _ = try read_metadata(view_b)
+    assert true
+}

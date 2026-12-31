@@ -1,0 +1,479 @@
+/// Synchsafe integers, ID3v2 unsynchronisation, and fast text codecs (Latin-1, UTF-16 BOM/LE/BE, UTF-8).
+namespace audio_tags
+
+/// Maximum value representable in a 28-bit ID3v2 synchsafe `u32` (`(1 << 28) - 1`).
+pub const MAX_SYNCHSAFE_U32: u32 = 0x0fff_ffffu32
+
+/// ID3v2 frame text encoding discriminator (`0..=3`).
+@derive(Copy, Eq, Show)
+pub enum TextEncoding {
+    /// ISO-8859-1 (Latin-1), single-byte NUL terminator (`0x00`).
+    Latin1,
+    /// UTF-16 with BOM (`0xFF 0xFE` LE or `0xFE 0xFF` BE), two-byte NUL terminator (`0x00 0x00`).
+    Utf16,
+    /// UTF-16BE without BOM (ID3v2.4), two-byte NUL terminator (`0x00 0x00`).
+    Utf16Be,
+    /// UTF-8 (ID3v2.4), single-byte NUL terminator (`0x00`).
+    Utf8,
+}
+
+/// Decode an ID3v2 text encoding indicator byte (`0..=3`).
+@inline
+pub fn TextEncoding.from_byte(b: u8) -> TextEncoding fails { TagError } {
+    match b {
+        0u8 => .Latin1,
+        1u8 => .Utf16,
+        2u8 => .Utf16Be,
+        3u8 => .Utf8,
+        _ => fail .InvalidEncoding { byte: b },
+    }
+}
+
+/// Encode a [[TextEncoding]] as its ID3v2 byte value (`0..=3`).
+@inline
+pub fn TextEncoding.to_byte(e: TextEncoding) -> u8 {
+    match e {
+        .Latin1 => 0u8,
+        .Utf16 => 1u8,
+        .Utf16Be => 2u8,
+        .Utf8 => 3u8,
+    }
+}
+
+/// Length in bytes of the string NUL terminator for `e` (1 for Latin-1/UTF-8, 2 for UTF-16).
+@inline
+pub fn TextEncoding.delim_len(e: TextEncoding) -> u64 {
+    match e {
+        .Latin1 | .Utf8 => 1u64,
+        .Utf16 | .Utf16Be => 2u64,
+    }
+}
+
+/// Encode a 28-bit unsigned integer into ID3v2 big-endian synchsafe format (7 bits per byte).
+@inline
+pub fn encode_synchsafe_u32(val: u32) -> u32 fails { TagError } {
+    if val > MAX_SYNCHSAFE_U32 {
+        fail .InvalidInput
+    }
+    let b0: u32 = (val >> 21u32) & 0x7fu32
+    let b1: u32 = (val >> 14u32) & 0x7fu32
+    let b2: u32 = (val >> 7u32) & 0x7fu32
+    let b3: u32 = val & 0x7fu32
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Decode a 32-bit big-endian synchsafe integer into its 28-bit unsigned value (ignoring MSBs).
+@inline
+pub fn decode_synchsafe_u32(raw: u32) -> u32 {
+    (raw & 0x7fu32)
+        | ((raw & 0x7f00u32) >> 1u32)
+        | ((raw & 0x007f_0000u32) >> 2u32)
+        | ((raw & 0x7f00_0000u32) >> 3u32)
+}
+
+/// Read and strictly validate a 4-byte synchsafe integer at `data[at..at + 4]`.
+/// Rejects any byte with bit 7 (`0x80`) set.
+@inline
+pub fn read_synchsafe_u32(data: [u8], at: u64) -> u32 fails { TagError } {
+    if at > data.len() || data.len() - at < 4u64 {
+        fail .Truncated { needed: 4u64, available: if at <= data.len() { data.len() - at } else { 0u64 } }
+    }
+    let b0: u8 = data[at]
+    let b1: u8 = data[at + 1u64]
+    let b2: u8 = data[at + 2u64]
+    let b3: u8 = data[at + 3u64]
+    if ((b0 | b1 | b2 | b3) & 0x80u8) != 0u8 {
+        fail .InvalidSynchsafe { at }
+    }
+    (b0.to_u32() << 21u32)
+        | (b1.to_u32() << 14u32)
+        | (b2.to_u32() << 7u32)
+        | b3.to_u32()
+}
+
+/// Returns `true` if `data` contains any `0xFF 0x00` unsynchronisation escape pair.
+/// Uses SIMD-accelerated `std.bytes.find_byte` so clean buffers pay zero allocations.
+pub fn has_unsync_sequences(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n < 2u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    let limit: u64 = n - 1u64
+    while pos < limit {
+        let hit: u64 = std.bytes.find_byte(data, pos, limit, 0xffu8)
+        if hit >= limit {
+            return false
+        }
+        if data[hit + 1u64] == 0u8 {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Decode ID3v2 unsynchronisation (`0xFF 0x00` -> `0xFF`) in a single SIMD-scanned pass.
+pub fn decode_unsync(data: [u8]) -> Vec<u8> {
+    let n: u64 = data.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte(data, pos, n, 0xffu8)
+        if hit >= n {
+            out.push_bytes(data[pos..n])
+            break
+        }
+        // Copy everything up to and including the 0xFF byte.
+        out.push_bytes(data[pos..(hit + 1u64)])
+        if hit + 1u64 < n && data[hit + 1u64] == 0u8 {
+            pos = hit + 2u64
+        } else {
+            pos = hit + 1u64
+        }
+    }
+    out
+}
+
+/// Encode ID3v2 unsynchronisation: inserts `0x00` after every `0xFF` followed by `0x00` or `>= 0xE0`.
+pub fn encode_unsync(data: [u8]) -> Vec<u8> {
+    let n: u64 = data.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte(data, pos, n, 0xffu8)
+        if hit >= n {
+            out.push_bytes(data[pos..n])
+            break
+        }
+        out.push_bytes(data[pos..(hit + 1u64)])
+        if hit + 1u64 < n {
+            let next: u8 = data[hit + 1u64]
+            if next == 0u8 || (next & 0xe0u8) == 0xe0u8 {
+                out.push(0u8)
+            }
+        }
+        pos = hit + 1u64
+    }
+    out
+}
+
+/// Find the byte offset of the first string terminator for `enc` starting at `from`, or `.None`.
+@inline
+pub fn find_delim(enc: TextEncoding, data: [u8], from: u64) -> Option<u64> {
+    let n: u64 = data.len()
+    if from >= n {
+        return .None
+    }
+    match enc {
+        .Latin1 | .Utf8 => {
+            let hit: u64 = std.bytes.find_byte(data, from, n, 0u8)
+            if hit < n { .Some(hit) } else { .None }
+        },
+        .Utf16 | .Utf16Be => {
+            let i: u64 = from
+            while i + 1u64 < n {
+                if std.bytes.load_u16_le(data, i) == 0u16 {
+                    return .Some(i)
+                }
+                i = i + 2u64
+            }
+            .None
+        },
+    }
+}
+
+/// Find the byte offset of the trailing NUL terminator sequence for ID3v2.4 text frames
+/// (preserving interior NULs that separate multi-valued text items), matching `rust-id3`.
+pub fn find_closing_delim(enc: TextEncoding, data: [u8]) -> Option<u64> {
+    let n: u64 = data.len()
+    match enc {
+        .Latin1 | .Utf8 => {
+            if n == 0u64 {
+                return .None
+            }
+            let i: u64 = n - 1u64
+            while i > 0u64 {
+                if data[i] != 0u8 {
+                    return if i + 1u64 == n { .None } else { .Some(i + 1u64) }
+                }
+                i = i - 1u64
+            }
+            .None
+        },
+        .Utf16 | .Utf16Be => {
+            if n < 2u64 {
+                return .None
+            }
+            let i: u64 = (n - 2u64) & ~1u64
+            while i > 1u64 {
+                if std.bytes.load_u16_le(data, i) != 0u16 {
+                    return if i + 2u64 == n { .None } else { .Some(i + 2u64) }
+                }
+                i = i - 2u64
+            }
+            .None
+        },
+    }
+}
+
+/// Decode ISO-8859-1 (Latin-1) bytes into a UTF-8 `str`.
+/// Fast path validates pure ASCII via SWAR/SIMD into inline SSO `str` with zero extra passes.
+@inline
+pub fn decode_latin1(data: [u8]) -> str {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return ""
+    }
+    try {
+        return std.bytes.to_str_ascii(data)?
+    } catch {
+        std.Malformed { at } => {
+            decode_latin1_slow(data, at)
+        },
+    }
+}
+
+@cold
+priv fn decode_latin1_slow(data: [u8], first_non_ascii: u64) -> str {
+    let n: u64 = data.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + (n - first_non_ascii))
+    if first_non_ascii > 0u64 {
+        out.push_bytes(data[0u64..first_non_ascii])
+    }
+    let i: u64 = first_non_ascii
+    while i < n {
+        let b: u8 = data[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xc0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3fu8))
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Decode UTF-8 bytes into an owned `str`, failing with [[TagError.InvalidUtf8]] on ill-formed input.
+@inline
+pub fn decode_utf8(data: [u8]) -> str fails { TagError } {
+    if data.len() == 0u64 {
+        return ""
+    }
+    try {
+        std.bytes.to_str(data)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Push a valid Unicode scalar value (`c <= 0x10FFFF`, not a surrogate) directly as UTF-8 bytes.
+@inline
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80u32 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push_byte((0xc0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xe0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+    }
+}
+
+/// Decode raw UTF-16 bytes (`little_endian = true` for LE, `false` for BE) into UTF-8 `str`.
+/// Short pure-ASCII UTF-16 inputs (`<= 23` code units) decode on the stack into inline SSO `str`
+/// with zero heap allocations.
+pub fn decode_utf16_raw(data: [u8], little_endian: bool) -> str fails { TagError } {
+    let pairs: u64 = data.len() >> 1u64
+    if pairs == 0u64 {
+        return ""
+    }
+    let limit: u64 = pairs << 1u64
+
+    // Zero-allocation stack fast path for short pure-ASCII UTF-16 strings (<= 23 units -> SSO).
+    if pairs <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        let all_ascii: bool = true
+        let k: u64 = 0u64
+        while k < pairs {
+            let off: u64 = k << 1u64
+            let u: u16 = if little_endian {
+                std.bytes.load_u16_le(data, off)
+            } else {
+                std.bytes.load_u16_be(data, off)
+            }
+            if u < 0x80u16 {
+                tmp[k] = u.to_u8()
+                k = k + 1u64
+            } else {
+                all_ascii = false
+                break
+            }
+        }
+        if all_ascii {
+            return try {
+                std.bytes.to_str_ascii(tmp[0u64..pairs])?
+            } catch {
+                std.Malformed { at } => fail .InvalidUtf16 { at },
+            }
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pairs + (pairs >> 1u64) + 4u64)
+    let i: u64 = 0u64
+    while i < limit {
+        let u: u16 = if little_endian {
+            std.bytes.load_u16_le(data, i)
+        } else {
+            std.bytes.load_u16_be(data, i)
+        }
+        if u < 0x80u16 {
+            out.push_byte(u.to_u8())
+            i = i + 2u64
+        } else if u < 0x800u16 {
+            let v: u32 = u.to_u32()
+            out.push_byte((0xc0u32 | (v >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (v & 0x3fu32)).to_u8())
+            i = i + 2u64
+        } else if u >= 0xd800u16 && u <= 0xdbffu16 {
+            if i + 2u64 >= limit {
+                fail .InvalidUtf16 { at: i }
+            }
+            let lo: u16 = if little_endian {
+                std.bytes.load_u16_le(data, i + 2u64)
+            } else {
+                std.bytes.load_u16_be(data, i + 2u64)
+            }
+            if lo < 0xdc00u16 || lo > 0xdfffu16 {
+                fail .InvalidUtf16 { at: i + 2u64 }
+            }
+            let scalar: u32 = 0x10000u32
+                + ((u.to_u32() - 0xd800u32) << 10u32)
+                + (lo.to_u32() - 0xdc00u32)
+            push_utf8_scalar(mut out, scalar)
+            i = i + 4u64
+        } else if u >= 0xdc00u16 && u <= 0xdfffu16 {
+            fail .InvalidUtf16 { at: i }
+        } else {
+            let v: u32 = u.to_u32()
+            out.push_byte((0xe0u32 | (v >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((v >> 6u32) & 0x3fu32)).to_u8())
+            out.push_byte((0x80u32 | (v & 0x3fu32)).to_u8())
+            i = i + 2u64
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf16 { at },
+    }
+}
+
+/// Decode UTF-16 with BOM (`0xFF 0xFE` = LE, `0xFE 0xFF` = BE). Empty input yields `""`.
+@inline
+pub fn decode_utf16_bom(data: [u8]) -> str fails { TagError } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n < 2u64 {
+        fail .InvalidUtf16 { at: 0u64 }
+    }
+    if data[0u64] == 0xffu8 && data[1u64] == 0xfeu8 {
+        decode_utf16_raw(data[2u64..n], true)?
+    } else if data[0u64] == 0xfeu8 && data[1u64] == 0xffu8 {
+        decode_utf16_raw(data[2u64..n], false)?
+    } else {
+        fail .InvalidUtf16 { at: 0u64 }
+    }
+}
+
+/// Decode `data` according to ID3v2 [[TextEncoding]].
+@inline
+pub fn decode_text(enc: TextEncoding, data: [u8]) -> str fails { TagError } {
+    match enc {
+        .Latin1 => decode_latin1(data),
+        .Utf16 => decode_utf16_bom(data)?,
+        .Utf16Be => decode_utf16_raw(data, false)?,
+        .Utf8 => decode_utf8(data)?,
+    }
+}
+
+/// Append `s` encoded with `enc` directly into `out` (no trailing terminator).
+pub fn push_encoded_text(mut out: std.bytes.Bytes, enc: TextEncoding, s: str) {
+    match enc {
+        .Utf8 => {
+            out.push_str(s)
+        },
+        .Latin1 => {
+            if std.text.is_ascii(s) {
+                out.push_str(s)
+            } else {
+                for c in s.chars() {
+                    out.push_byte((c & 0xffu32).to_u8())
+                }
+            }
+        },
+        .Utf16 => {
+            // Little-endian BOM followed by UTF-16LE code units.
+            out.push_byte(0xffu8)
+            out.push_byte(0xfeu8)
+            for c in s.chars() {
+                if c < 0x10000u32 {
+                    out.push_u16_le(c.to_u16())
+                } else {
+                    let v: u32 = c - 0x10000u32
+                    let hi: u16 = (0xd800u32 + (v >> 10u32)).to_u16()
+                    let lo: u16 = (0xdc00u32 + (v & 0x3ffu32)).to_u16()
+                    out.push_u16_le(hi)
+                    out.push_u16_le(lo)
+                }
+            }
+        },
+        .Utf16Be => {
+            for c in s.chars() {
+                if c < 0x10000u32 {
+                    out.push_u16_be(c.to_u16())
+                } else {
+                    let v: u32 = c - 0x10000u32
+                    let hi: u16 = (0xd800u32 + (v >> 10u32)).to_u16()
+                    let lo: u16 = (0xdc00u32 + (v & 0x3ffu32)).to_u16()
+                    out.push_u16_be(hi)
+                    out.push_u16_be(lo)
+                }
+            }
+        },
+    }
+}
+
+/// Append the NUL string terminator for `enc` (`0x00` or `0x00 0x00`).
+@inline
+pub fn push_delim(mut out: std.bytes.Bytes, enc: TextEncoding) {
+    match enc {
+        .Latin1 | .Utf8 => out.push_byte(0u8),
+        .Utf16 | .Utf16Be => {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        },
+    }
+}
+
+/// Encode `s` into a freshly allocated `Vec<u8>` according to `enc`.
+pub fn encode_text(enc: TextEncoding, s: str) -> Vec<u8> {
+    let cap: u64 = match enc {
+        .Latin1 | .Utf8 => s.len(),
+        .Utf16 => 2u64 + s.len() * 2u64,
+        .Utf16Be => s.len() * 2u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    push_encoded_text(mut out, enc, s)
+    out.into_vec()
+}

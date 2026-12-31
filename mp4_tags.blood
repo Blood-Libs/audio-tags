@@ -1,0 +1,557 @@
+/// MP4 / M4A ISOBMFF box navigator (`ftyp` -> `moov` -> `udta` -> `meta` -> `ilst`)
+/// and iTunes metadata atom parser & encoder.
+namespace audio_tags
+
+/// Embedded artwork extracted from a `covr` atom.
+@derive(Eq, Show)
+pub struct Mp4Artwork {
+    /// MIME type derived from the `data` atom type indicator (`13` = `image/jpeg`, `14` = `image/png`, else `application/octet-stream`).
+    pub mime_type: str,
+    /// Raw iTunes `data` type indicator (e.g. `13` JPEG, `14` PNG, `0` raw).
+    pub data_type: u32,
+    pub data: Vec<u8>,
+}
+
+/// Freeform iTunes atom (`----`) carrying `mean`, `name`, and `data` payload.
+@derive(Eq, Show)
+pub struct Mp4Freeform {
+    pub mean: str,
+    pub name: str,
+    /// Decoded UTF-8 string when `data_type == 1` (or valid UTF-8), empty otherwise.
+    pub value: str,
+    pub raw: Vec<u8>,
+    pub data_type: u32,
+}
+
+/// Parsed MP4 / M4A iTunes `ilst` metadata container.
+@derive(Eq, Show)
+pub struct Mp4Tags {
+    pub major_brand: str,
+    pub title: Option<str>,
+    pub artist: Option<str>,
+    pub album_artist: Option<str>,
+    pub album: Option<str>,
+    pub year: Option<str>,
+    pub genre: Option<str>,
+    pub comment: Option<str>,
+    pub composer: Option<str>,
+    pub encoder: Option<str>,
+    pub lyrics: Option<str>,
+    pub copyright: Option<str>,
+    pub track: Option<u16>,
+    pub total_tracks: Option<u16>,
+    pub disc: Option<u16>,
+    pub total_discs: Option<u16>,
+    pub bpm: Option<u16>,
+    pub compilation: Option<bool>,
+    pub artworks: Vec<Mp4Artwork>,
+    pub freeforms: Vec<Mp4Freeform>,
+}
+
+/// Construct an empty [[Mp4Tags]] container.
+pub fn Mp4Tags.new() -> Mp4Tags {
+    Mp4Tags {
+        major_brand: "M4A ",
+        title: .None,
+        artist: .None,
+        album_artist: .None,
+        album: .None,
+        year: .None,
+        genre: .None,
+        comment: .None,
+        composer: .None,
+        encoder: .None,
+        lyrics: .None,
+        copyright: .None,
+        track: .None,
+        total_tracks: .None,
+        disc: .None,
+        total_discs: .None,
+        bpm: .None,
+        compilation: .None,
+        artworks: Vec.new<Mp4Artwork>(),
+        freeforms: Vec.new<Mp4Freeform>(),
+    }
+}
+
+/// FourCC constants (big-endian `u32`).
+priv const FOURCC_FTYP: u32 = 0x6674_7970u32 // "ftyp"
+priv const FOURCC_MOOV: u32 = 0x6d6f_6f76u32 // "moov"
+priv const FOURCC_UDTA: u32 = 0x7564_7461u32 // "udta"
+priv const FOURCC_META: u32 = 0x6d65_7461u32 // "meta"
+priv const FOURCC_ILST: u32 = 0x696c_7374u32 // "ilst"
+priv const FOURCC_DATA: u32 = 0x6461_7461u32 // "data"
+priv const FOURCC_MEAN: u32 = 0x6d65_616eu32 // "mean"
+priv const FOURCC_NAME: u32 = 0x6e61_6d65u32 // "name"
+priv const FOURCC_CNAM: u32 = 0xa96e_616du32 // "©nam"
+priv const FOURCC_CART: u32 = 0xa941_5254u32 // "©ART"
+priv const FOURCC_AART: u32 = 0x6141_5254u32 // "aART"
+priv const FOURCC_CALB: u32 = 0xa961_6c62u32 // "©alb"
+priv const FOURCC_CDAY: u32 = 0xa964_6179u32 // "©day"
+priv const FOURCC_CGEN: u32 = 0xa967_656eu32 // "©gen"
+priv const FOURCC_GNRE: u32 = 0x676e_7265u32 // "gnre"
+priv const FOURCC_CCMT: u32 = 0xa963_6d74u32 // "©cmt"
+priv const FOURCC_CWRT: u32 = 0xa977_7274u32 // "©wrt"
+priv const FOURCC_CTOO: u32 = 0xa974_6f6fu32 // "©too"
+priv const FOURCC_CLYR: u32 = 0xa96c_7972u32 // "©lyr"
+priv const FOURCC_CPRT: u32 = 0x6370_7274u32 // "cprt"
+priv const FOURCC_TRKN: u32 = 0x7472_6b6eu32 // "trkn"
+priv const FOURCC_DISK: u32 = 0x6469_736bu32 // "disk"
+priv const FOURCC_TMPO: u32 = 0x746d_706fu32 // "tmpo"
+priv const FOURCC_CPIL: u32 = 0x6370_696cu32 // "cpil"
+priv const FOURCC_COVR: u32 = 0x636f_7672u32 // "covr"
+priv const FOURCC_DASH: u32 = 0x2d2d_2d2du32 // "----"
+
+/// Returns `true` if `data` begins with an ISOBMFF `ftyp` or `moov` box header.
+@inline
+pub fn has_mp4(data: [u8]) -> bool {
+    if data.len() < 8u64 {
+        return false
+    }
+    let fourcc: u32 = std.bytes.load_u32_be(data, 4u64)
+    fourcc == FOURCC_FTYP || fourcc == FOURCC_MOOV
+}
+
+/// Decoded ISOBMFF box bounds within a parent slice: `(fourcc, payload_start, box_end)`.
+@derive(Copy, Eq, Show)
+priv struct BoxSpan {
+    pub fourcc: u32,
+    pub payload_start: u64,
+    pub box_end: u64,
+}
+
+/// Safely decode one ISOBMFF box header at `data[pos..end]`, supporting 32-bit size,
+/// 64-bit `largesize` (`size == 1`), and open-ended `size == 0` (to `end`).
+priv fn read_box_header(data: [u8], pos: u64, end: u64) -> BoxSpan fails { TagError } {
+    if end < pos || end - pos < 8u64 {
+        fail .Truncated { needed: pos + 8u64, available: end }
+    }
+    let raw_size: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+    let fourcc: u32 = std.bytes.load_u32_be(data, pos + 4u64)
+    if raw_size == 0u64 {
+        return BoxSpan { fourcc, payload_start: pos + 8u64, box_end: end }
+    }
+    if raw_size == 1u64 {
+        if end - pos < 16u64 {
+            fail .Truncated { needed: pos + 16u64, available: end }
+        }
+        let large: u64 = std.bytes.load_u64_be(data, pos + 8u64)
+        if large < 16u64 || large > end - pos {
+            fail .MalformedHeader { at: pos }
+        }
+        return BoxSpan { fourcc, payload_start: pos + 16u64, box_end: pos + large }
+    }
+    if raw_size < 8u64 || raw_size > end - pos {
+        fail .MalformedHeader { at: pos }
+    }
+    BoxSpan { fourcc, payload_start: pos + 8u64, box_end: pos + raw_size }
+}
+
+/// Find the first child box with `target_fourcc` inside `data[start..end]`.
+priv fn find_child_box(data: [u8], start: u64, end: u64, target_fourcc: u32, limits: ParseLimits) -> Option<BoxSpan> fails { TagError } {
+    let pos: u64 = start
+    let seen: u64 = 0u64
+    while pos < end {
+        if end - pos < 8u64 {
+            break
+        }
+        if seen >= limits.max_items {
+            fail .LimitExceeded { limit: limits.max_items }
+        }
+        let bx: BoxSpan = read_box_header(data, pos, end)?
+        if bx.fourcc == target_fourcc {
+            return .Some(bx)
+        }
+        if bx.box_end <= pos {
+            fail .MalformedHeader { at: pos }
+        }
+        pos = bx.box_end
+        seen = seen + 1u64
+    }
+    .None
+}
+
+/// Parse an iTunes `data` sub-atom payload: returns `(type_indicator, value_slice)`.
+priv fn parse_data_atom(atom: [u8], at: u64) -> (u32, [u8]) fails { TagError } {
+    if atom.len() < 8u64 {
+        fail .MalformedFrame { at }
+    }
+    let dtype: u32 = std.bytes.load_u32_be(atom, 0u64) & 0x00ff_ffffu32
+    // Bytes 4..8 are locale (country/language); payload follows at 8..
+    (dtype, atom[8u64..atom.len()])
+}
+
+priv fn decode_mp4_text_value(dtype: u32, val: [u8]) -> str fails { TagError } {
+    match dtype {
+        2u32 => decode_utf16_raw(val, false)?,
+        _ => decode_utf8(val)?,
+    }
+}
+
+priv fn parse_ilst(data: [u8], ilst_start: u64, ilst_end: u64, mut tags: Mp4Tags, limits: ParseLimits) fails { TagError } {
+    let pos: u64 = ilst_start
+    let count: u64 = 0u64
+    while pos < ilst_end {
+        if ilst_end - pos < 8u64 {
+            break
+        }
+        if count >= limits.max_items {
+            fail .LimitExceeded { limit: limits.max_items }
+        }
+        let item_box: BoxSpan = read_box_header(data, pos, ilst_end)?
+        if item_box.box_end <= pos {
+            fail .MalformedFrame { at: pos }
+        }
+        if item_box.fourcc == FOURCC_DASH {
+            parse_freeform_atom(data, item_box.payload_start, item_box.box_end, mut tags, limits)?
+        } else if item_box.fourcc == FOURCC_COVR {
+            // covr may contain multiple `data` sub-atoms.
+            let cpos: u64 = item_box.payload_start
+            let sub_count: u64 = 0u64
+            while cpos < item_box.box_end {
+                if item_box.box_end - cpos < 8u64 {
+                    break
+                }
+                if sub_count >= limits.max_items {
+                    fail .LimitExceeded { limit: limits.max_items }
+                }
+                let sub: BoxSpan = read_box_header(data, cpos, item_box.box_end)?
+                if sub.fourcc == FOURCC_DATA {
+                    let (dtype, val) = parse_data_atom(data[sub.payload_start..sub.box_end], cpos)?
+                    if val.len() > limits.max_picture_bytes {
+                        fail .LimitExceeded { limit: limits.max_picture_bytes }
+                    }
+                    let mime: str = match dtype {
+                        13u32 => "image/jpeg",
+                        14u32 => "image/png",
+                        _ => "application/octet-stream",
+                    }
+                    let bytes: Vec<u8> = Vec.with_capacity<u8>(val.len())
+                    if val.len() > 0u64 {
+                        bytes.push_bytes(val)
+                    }
+                    tags.artworks.push(Mp4Artwork { mime_type: mime, data_type: dtype, data: move bytes })
+                }
+                cpos = sub.box_end
+                sub_count = sub_count + 1u64
+            }
+        } else {
+            if find_child_box(data, item_box.payload_start, item_box.box_end, FOURCC_DATA, limits)? is .Some(dbox) {
+                let (dtype, val) = parse_data_atom(data[dbox.payload_start..dbox.box_end], dbox.payload_start)?
+                match item_box.fourcc {
+                    FOURCC_CNAM => tags.title = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CART => tags.artist = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_AART => tags.album_artist = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CALB => tags.album = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CDAY => tags.year = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CGEN => tags.genre = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_GNRE => {
+                        if val.len() >= 2u64 {
+                            let idx1: u16 = std.bytes.load_u16_be(val, 0u64)
+                            if idx1 > 0u16 && (idx1 - 1u16).to_u64() < ID3V1_GENRE_COUNT {
+                                if id3v1_genre_name((idx1 - 1u16).to_u8()) is .Some(gname) {
+                                    tags.genre = .Some(gname)
+                                }
+                            }
+                        }
+                    },
+                    FOURCC_CCMT => tags.comment = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CWRT => tags.composer = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CTOO => tags.encoder = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CLYR => tags.lyrics = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_CPRT => tags.copyright = .Some(decode_mp4_text_value(dtype, val)?),
+                    FOURCC_TRKN => {
+                        if val.len() >= 4u64 {
+                            let tr: u16 = std.bytes.load_u16_be(val, 2u64)
+                            if tr > 0u16 {
+                                tags.track = .Some(tr)
+                            }
+                        }
+                        if val.len() >= 6u64 {
+                            let tot: u16 = std.bytes.load_u16_be(val, 4u64)
+                            if tot > 0u16 {
+                                tags.total_tracks = .Some(tot)
+                            }
+                        }
+                    },
+                    FOURCC_DISK => {
+                        if val.len() >= 4u64 {
+                            let dn: u16 = std.bytes.load_u16_be(val, 2u64)
+                            if dn > 0u16 {
+                                tags.disc = .Some(dn)
+                            }
+                        }
+                        if val.len() >= 6u64 {
+                            let dt: u16 = std.bytes.load_u16_be(val, 4u64)
+                            if dt > 0u16 {
+                                tags.total_discs = .Some(dt)
+                            }
+                        }
+                    },
+                    FOURCC_TMPO => {
+                        if val.len() >= 2u64 {
+                            tags.bpm = .Some(std.bytes.load_u16_be(val, 0u64))
+                        } else if val.len() == 1u64 {
+                            tags.bpm = .Some(val[0u64].to_u16())
+                        }
+                    },
+                    FOURCC_CPIL => {
+                        if val.len() >= 1u64 {
+                            tags.compilation = .Some(val[0u64] != 0u8)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        pos = item_box.box_end
+        count = count + 1u64
+    }
+}
+
+priv fn parse_freeform_atom(data: [u8], start: u64, end: u64, mut tags: Mp4Tags, limits: ParseLimits) fails { TagError } {
+    let mean: str = ""
+    let name: str = ""
+    let dtype: u32 = 0u32
+    let value: str = ""
+    let raw: Vec<u8> = Vec.new<u8>()
+    let has_data: bool = false
+
+    let pos: u64 = start
+    let seen: u64 = 0u64
+    while pos < end {
+        if end - pos < 8u64 {
+            break
+        }
+        if seen >= limits.max_items {
+            fail .LimitExceeded { limit: limits.max_items }
+        }
+        let sub: BoxSpan = read_box_header(data, pos, end)?
+        let sp: [u8] = data[sub.payload_start..sub.box_end]
+        match sub.fourcc {
+            FOURCC_MEAN => {
+                // FullBox: 4-byte version+flags followed by UTF-8 domain string.
+                if sp.len() >= 4u64 {
+                    mean = decode_utf8(sp[4u64..sp.len()])?
+                }
+            },
+            FOURCC_NAME => {
+                if sp.len() >= 4u64 {
+                    name = decode_utf8(sp[4u64..sp.len()])?
+                }
+            },
+            FOURCC_DATA => {
+                let (dt, val) = parse_data_atom(sp, pos)?
+                dtype = dt
+                raw = Vec.with_capacity<u8>(val.len())
+                if val.len() > 0u64 {
+                    raw.push_bytes(val)
+                }
+                if dt == 1u32 || dt == 2u32 {
+                    value = decode_mp4_text_value(dt, val)?
+                }
+                has_data = true
+            },
+            _ => (),
+        }
+        pos = sub.box_end
+        seen = seen + 1u64
+    }
+    if has_data {
+        tags.freeforms.push(Mp4Freeform { mean, name, value, raw: move raw, data_type: dtype })
+    }
+}
+
+/// Parse MP4 / M4A iTunes `ilst` tags by navigating `ftyp` / `moov` -> `udta` -> `meta` -> `ilst`.
+pub fn parse_mp4_tags(data: [u8]) -> Mp4Tags fails { TagError } {
+    parse_mp4_tags_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse MP4 / M4A iTunes `ilst` tags enforcing `limits`.
+pub fn parse_mp4_tags_with_limits(data: [u8], limits: ParseLimits) -> Mp4Tags fails { TagError } {
+    let n: u64 = data.len()
+    if !has_mp4(data) {
+        fail .InvalidMagic
+    }
+    let tags: Mp4Tags = Mp4Tags.new()
+    tags.major_brand = ""
+
+    let pos: u64 = 0u64
+    let seen: u64 = 0u64
+    let found_ilst: bool = false
+    while pos < n {
+        if n - pos < 8u64 {
+            break
+        }
+        if seen >= limits.max_items {
+            fail .LimitExceeded { limit: limits.max_items }
+        }
+        let top: BoxSpan = read_box_header(data, pos, n)?
+        if top.fourcc == FOURCC_FTYP {
+            if top.box_end - top.payload_start >= 4u64 {
+                tags.major_brand = decode_latin1(data[top.payload_start..(top.payload_start + 4u64)])
+            }
+        } else if top.fourcc == FOURCC_MOOV {
+            if find_child_box(data, top.payload_start, top.box_end, FOURCC_UDTA, limits)? is .Some(udta) {
+                if find_child_box(data, udta.payload_start, udta.box_end, FOURCC_META, limits)? is .Some(meta) {
+                    // ISO 14496-12 `meta` is a FullBox (4 bytes version + flags before child boxes).
+                    if meta.box_end - meta.payload_start >= 4u64 {
+                        let meta_children: u64 = meta.payload_start + 4u64
+                        if find_child_box(data, meta_children, meta.box_end, FOURCC_ILST, limits)? is .Some(ilst) {
+                            parse_ilst(data, ilst.payload_start, ilst.box_end, mut tags, limits)?
+                            found_ilst = true
+                        }
+                    }
+                }
+            }
+        }
+        if top.box_end <= pos {
+            fail .MalformedHeader { at: pos }
+        }
+        pos = top.box_end
+        seen = seen + 1u64
+    }
+
+    if !found_ilst && tags.major_brand.is_empty() {
+        fail .NoTag
+    }
+    tags
+}
+
+// --- MP4 / M4A Minimal Container Encoder ---
+
+priv fn push_box(mut out: std.bytes.Bytes, fourcc: u32, payload: [u8]) fails { TagError } {
+    let total: u64 = 8u64 + payload.len()
+    if total > 0xffff_ffffu64 {
+        fail .InvalidInput
+    }
+    out.push_u32_be(total.to_u32())
+    out.push_u32_be(fourcc)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+}
+
+priv fn push_ilst_text(mut ilst: std.bytes.Bytes, fourcc: u32, text: str) fails { TagError } {
+    let data_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + text.len())
+    data_buf.push_u32_be(1u32) // type 1 = UTF-8
+    data_buf.push_u32_be(0u32) // locale 0
+    data_buf.push_str(text)
+    let item_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + text.len())
+    push_box(mut item_buf, FOURCC_DATA, data_buf.view_of())?
+    push_box(mut ilst, fourcc, item_buf.view_of())?
+}
+
+priv fn push_ilst_pair(mut ilst: std.bytes.Bytes, fourcc: u32, num: u16, total: u16) fails { TagError } {
+    let data_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    data_buf.push_u32_be(0u32) // implicit binary
+    data_buf.push_u32_be(0u32)
+    data_buf.push_u16_be(0u16)
+    data_buf.push_u16_be(num)
+    data_buf.push_u16_be(total)
+    data_buf.push_u16_be(0u16)
+    let item_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_box(mut item_buf, FOURCC_DATA, data_buf.view_of())?
+    push_box(mut ilst, fourcc, item_buf.view_of())?
+}
+
+/// Encode `tags` into a valid minimal MP4/M4A container (`ftyp` + `moov` -> `udta` -> `meta` -> `ilst`).
+pub fn encode_mp4_tags(tags: Mp4Tags) -> Vec<u8> fails { TagError } {
+    let ilst: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if tags.title is .Some(s) { push_ilst_text(mut ilst, FOURCC_CNAM, s)? }
+    if tags.artist is .Some(s) { push_ilst_text(mut ilst, FOURCC_CART, s)? }
+    if tags.album_artist is .Some(s) { push_ilst_text(mut ilst, FOURCC_AART, s)? }
+    if tags.album is .Some(s) { push_ilst_text(mut ilst, FOURCC_CALB, s)? }
+    if tags.year is .Some(s) { push_ilst_text(mut ilst, FOURCC_CDAY, s)? }
+    if tags.genre is .Some(s) { push_ilst_text(mut ilst, FOURCC_CGEN, s)? }
+    if tags.comment is .Some(s) { push_ilst_text(mut ilst, FOURCC_CCMT, s)? }
+    if tags.composer is .Some(s) { push_ilst_text(mut ilst, FOURCC_CWRT, s)? }
+    if tags.encoder is .Some(s) { push_ilst_text(mut ilst, FOURCC_CTOO, s)? }
+    if tags.lyrics is .Some(s) { push_ilst_text(mut ilst, FOURCC_CLYR, s)? }
+    if tags.copyright is .Some(s) { push_ilst_text(mut ilst, FOURCC_CPRT, s)? }
+
+    if tags.track.is_some() || tags.total_tracks.is_some() {
+        push_ilst_pair(mut ilst, FOURCC_TRKN, tags.track ?? 0u16, tags.total_tracks ?? 0u16)?
+    }
+    if tags.disc.is_some() || tags.total_discs.is_some() {
+        push_ilst_pair(mut ilst, FOURCC_DISK, tags.disc ?? 0u16, tags.total_discs ?? 0u16)?
+    }
+    if tags.bpm is .Some(b) {
+        let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+        db.push_u32_be(21u32) // signed big-endian integer
+        db.push_u32_be(0u32)
+        db.push_u16_be(b)
+        let ib: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+        push_box(mut ib, FOURCC_DATA, db.view_of())?
+        push_box(mut ilst, FOURCC_TMPO, ib.view_of())?
+    }
+    if tags.compilation is .Some(cp) {
+        let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+        db.push_u32_be(21u32)
+        db.push_u32_be(0u32)
+        db.push_byte(if cp { 1u8 } else { 0u8 })
+        let ib: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64)
+        push_box(mut ib, FOURCC_DATA, db.view_of())?
+        push_box(mut ilst, FOURCC_CPIL, ib.view_of())?
+    }
+    if !tags.artworks.is_empty() {
+        let covr_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        for i in 0u64..tags.artworks.len() {
+            if tags.artworks.get_view(i) is .Some(art) {
+                let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + art.data.len())
+                db.push_u32_be(art.data_type)
+                db.push_u32_be(0u32)
+                db.push_bytes(art.data.view_of())
+                push_box(mut covr_body, FOURCC_DATA, db.view_of())?
+            }
+        }
+        push_box(mut ilst, FOURCC_COVR, covr_body.view_of())?
+    }
+    for i in 0u64..tags.freeforms.len() {
+        if tags.freeforms.get_view(i) is .Some(ff) {
+            let ff_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let mean_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + ff.mean.len())
+            mean_b.push_u32_be(0u32)
+            mean_b.push_str(ff.mean)
+            push_box(mut ff_body, FOURCC_MEAN, mean_b.view_of())?
+
+            let name_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + ff.name.len())
+            name_b.push_u32_be(0u32)
+            name_b.push_str(ff.name)
+            push_box(mut ff_body, FOURCC_NAME, name_b.view_of())?
+
+            let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + ff.raw.len() + ff.value.len())
+            db.push_u32_be(ff.data_type)
+            db.push_u32_be(0u32)
+            if !ff.raw.is_empty() {
+                db.push_bytes(ff.raw.view_of())
+            } else {
+                db.push_str(ff.value)
+            }
+            push_box(mut ff_body, FOURCC_DATA, db.view_of())?
+            push_box(mut ilst, FOURCC_DASH, ff_body.view_of())?
+        }
+    }
+
+    // Wrap ilst -> meta (FullBox 4 zero bytes + ilst) -> udta -> moov
+    let meta_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + ilst.len())
+    meta_body.push_u32_be(0u32) // version + flags
+    push_box(mut meta_body, FOURCC_ILST, ilst.view_of())?
+
+    let udta_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + meta_body.len())
+    push_box(mut udta_body, FOURCC_META, meta_body.view_of())?
+
+    let moov_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + udta_body.len())
+    push_box(mut moov_body, FOURCC_UDTA, udta_body.view_of())?
+
+    let ftyp_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    let brand: str = if tags.major_brand.len() == 4u64 { tags.major_brand.clone() } else { "M4A " }
+    ftyp_body.push_str(brand)
+    ftyp_body.push_u32_be(0u32)
+    ftyp_body.push_str("isom")
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + moov_body.len())
+    push_box(mut out, FOURCC_FTYP, ftyp_body.view_of())?
+    push_box(mut out, FOURCC_MOOV, moov_body.view_of())?
+    out.into_vec()
+}

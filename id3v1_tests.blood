@@ -1,0 +1,167 @@
+/// Unit and round-trip tests for ID3v1, ID3v1.1, ID3v1+ (`TAG+`), and the 192-entry Winamp genre table.
+namespace audio_tags
+
+test "id3v1: complete 192 Winamp genre table bounds and lookup" {
+    assert id3v1_genre_name(0u8) == .Some("Blues")
+    assert id3v1_genre_name(17u8) == .Some("Rock")
+    assert id3v1_genre_name(31u8) == .Some("Trance")
+    assert id3v1_genre_name(79u8) == .Some("Hard Rock")
+    assert id3v1_genre_name(80u8) == .Some("Folk")
+    assert id3v1_genre_name(147u8) == .Some("SynthPop")
+    assert id3v1_genre_name(148u8) == .Some("Abstract")
+    assert id3v1_genre_name(177u8) == .Some("Psytrance")
+    assert id3v1_genre_name(186u8) == .Some("Podcast")
+    assert id3v1_genre_name(189u8) == .Some("Dubstep")
+    assert id3v1_genre_name(191u8) == .Some("Psybient")
+    assert id3v1_genre_name(192u8).is_none()
+    assert id3v1_genre_name(255u8).is_none()
+
+    // Case-insensitive reverse lookup across original and extended Winamp genres
+    assert id3v1_genre_id("blues") == .Some(0u8)
+    assert id3v1_genre_id("TRANCE") == .Some(31u8)
+    assert id3v1_genre_id("synthpop") == .Some(147u8)
+    assert id3v1_genre_id("PSYBIENT") == .Some(191u8)
+    assert id3v1_genre_id("Nonexistent Genre").is_none()
+
+    // Every index 0..=191 must be non-empty and reverse-lookup cleanly
+    for i in 0u64..192u64 {
+        let .Some(name) = id3v1_genre_name(i.to_u8()) else {
+            assert false
+            return ()
+        }
+        assert !name.is_empty()
+        assert id3v1_genre_id(name) == .Some(i.to_u8())
+    }
+}
+
+test "id3v1: parse and encode ID3v1.0 (30-byte comment, no track)" {
+    let tag: Id3v1Tag = Id3v1Tag {
+        title: "Bohemian Rhapsody",
+        artist: "Queen",
+        album: "A Night at the Opera",
+        year: "1975",
+        comment: "Full 30-byte v1.0 comment text",
+        track: .None,
+        genre_id: 17u8,
+        is_v1_1: false,
+        extended: .None,
+    }
+    let raw: Vec<u8> = encode_id3v1(tag)
+    assert raw.len() == 128u64
+    assert has_id3v1(raw.view_of())
+
+    let parsed: Id3v1Tag = parse_id3v1(raw.view_of())?
+    assert parsed.title == "Bohemian Rhapsody"
+    assert parsed.artist == "Queen"
+    assert parsed.album == "A Night at the Opera"
+    assert parsed.year == "1975"
+    assert parsed.comment == "Full 30-byte v1.0 comment text"
+    assert parsed.track.is_none()
+    assert !parsed.is_v1_1
+    assert parsed.genre_id == 17u8
+    assert parsed.genre() == .Some("Rock")
+}
+
+test "id3v1: parse and encode ID3v1.1 with track number and Latin-1 accents" {
+    let tag: Id3v1Tag = Id3v1Tag {
+        title: "Águas de Março",
+        artist: "Elis Regina",
+        album: "Elis & Tom",
+        year: "1974",
+        comment: "Bossa Nova classic",
+        track: .Some(1u8),
+        genre_id: 86u8,
+        is_v1_1: true,
+        extended: .None,
+    }
+    let encoded: Vec<u8> = encode_id3v1(tag)
+    assert encoded.len() == 128u64
+    assert encoded[125u64] == 0u8
+    assert encoded[126u64] == 1u8
+
+    // Prepend dummy MP3 payload bytes to verify trailing detection
+    let mp3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    for _ in 0u64..40u64 {
+        mp3.push_byte(0xaau8)
+    }
+    mp3.push_bytes(encoded.view_of())
+
+    let parsed: Id3v1Tag = parse_id3v1(mp3.view_of())?
+    assert parsed.title == "Águas de Março"
+    assert parsed.artist == "Elis Regina"
+    assert parsed.album == "Elis & Tom"
+    assert parsed.year == "1974"
+    assert parsed.comment == "Bossa Nova classic"
+    assert parsed.track == .Some(1u8)
+    assert parsed.is_v1_1
+    assert parsed.genre() == .Some("Latin")
+}
+
+test "id3v1: space-padded fields and TAG+ extended block" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(355u64)
+    // TAG+ extended block (227 bytes)
+    buf.push_str("TAG+")
+    // 60 bytes title ext
+    buf.push_str(" (Extended Remix)")
+    for _ in 0u64..(60u64 - 17u64) { buf.push_byte(0u8) }
+    // 60 bytes artist ext
+    buf.push_str(" feat. Synth")
+    for _ in 0u64..(60u64 - 12u64) { buf.push_byte(0u8) }
+    // 60 bytes album ext
+    for _ in 0u64..60u64 { buf.push_byte(0u8) }
+    // speed (1 byte = 3 fast)
+    buf.push_byte(3u8)
+    // 30 bytes genre_str
+    buf.push_str("Melodic Trance")
+    for _ in 0u64..(30u64 - 14u64) { buf.push_byte(0u8) }
+    // 6 bytes start_time, 6 bytes end_time
+    buf.push_str("000:05")
+    buf.push_str("006:42")
+    assert buf.len() == 227u64
+
+    // Standard 128-byte TAG block with space padding
+    buf.push_str("TAG")
+    // 30 bytes title
+    buf.push_str("123456789012345678901234567890")
+    // 30 bytes artist
+    buf.push_str("ArtistName")
+    for _ in 0u64..20u64 { buf.push_byte(0u8) }
+    // 30 bytes album (space padded)
+    buf.push_str("AlbumTitle")
+    for _ in 0u64..20u64 { buf.push_byte(0x20u8) }
+    // 4 bytes year
+    buf.push_str("2026")
+    // 28 bytes comment + 0x00 + track 7
+    buf.push_str("Hi")
+    for _ in 0u64..26u64 { buf.push_byte(0x20u8) }
+    buf.push_byte(0u8)
+    buf.push_byte(7u8)
+    // genre id 31 (Trance)
+    buf.push_byte(31u8)
+    assert buf.len() == 355u64
+
+    let parsed: Id3v1Tag = parse_id3v1(buf.view_of())?
+    assert parsed.title == "123456789012345678901234567890 (Extended Remix)"
+    assert parsed.artist == "ArtistName feat. Synth"
+    assert parsed.album == "AlbumTitle"
+    assert parsed.year == "2026"
+    assert parsed.comment == "Hi"
+    assert parsed.track == .Some(7u8)
+    assert parsed.genre() == .Some("Melodic Trance")
+    let .Some(ext) = parsed.extended else {
+        assert false
+        return ()
+    }
+    assert ext.speed == .Some(3u8)
+    assert ext.start_time == "000:05"
+    assert ext.end_time == "006:42"
+}
+
+test "id3v1: rejects short or non-TAG buffers" {
+    assert !has_id3v1([])
+    assert !has_id3v1([0x54u8, 0x41u8, 0x47u8])
+    let r1: Result<Id3v1Tag, TagError> = try parse_id3v1([0u8; 64])
+    assert r1 == .Err(.NoTag)
+    let r2: Result<Id3v1Tag, TagError> = try parse_id3v1([0u8; 128])
+    assert r2 == .Err(.NoTag)
+}

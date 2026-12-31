@@ -1,0 +1,353 @@
+/// APEv2 (`APETAGEX`) metadata tag parser and encoder.
+namespace audio_tags
+
+/// Fixed size of an APEv2 header or footer preamble in bytes.
+pub const APEV2_PREAMBLE_SIZE: u64 = 32u64
+
+/// Standard APEv2 version number (`2000`).
+pub const APEV2_VERSION: u32 = 2000u32
+
+/// APEv2 item value encoding discriminator (bits 2..1 of item flags).
+@derive(Copy, Eq, Show)
+pub enum ApeItemType {
+    /// UTF-8 encoded text (0).
+    Utf8,
+    /// Raw binary data (1).
+    Binary,
+    /// External resource locator / URL in UTF-8 (2).
+    ExternalLocator,
+    /// Reserved value (3).
+    Reserved,
+}
+
+@inline
+priv fn ape_item_type_from_flags(flags: u32) -> ApeItemType {
+    match (flags >> 1u32) & 3u32 {
+        0u32 => .Utf8,
+        1u32 => .Binary,
+        2u32 => .ExternalLocator,
+        _ => .Reserved,
+    }
+}
+
+@inline
+priv fn ape_item_type_to_bits(t: ApeItemType) -> u32 {
+    match t {
+        .Utf8 => 0u32,
+        .Binary => 2u32,
+        .ExternalLocator => 4u32,
+        .Reserved => 6u32,
+    }
+}
+
+/// A single key/value item inside an APEv2 tag.
+@derive(Eq, Show)
+pub struct ApeItem {
+    pub key: str,
+    pub item_type: ApeItemType,
+    pub read_only: bool,
+    pub value: Vec<u8>,
+}
+
+/// Decode `it.value` as UTF-8 when `it.item_type` is `Utf8` or `ExternalLocator`.
+pub fn ApeItem.as_str(it: ApeItem) -> Option<str> {
+    match it.item_type {
+        .Utf8 | .ExternalLocator => {
+            (try decode_utf8(it.value.view_of())).ok()
+        },
+        .Binary | .Reserved => .None,
+    }
+}
+
+/// Decoded APEv2 metadata tag.
+@derive(Eq, Show)
+pub struct ApeTag {
+    pub version: u32,
+    pub items: Vec<ApeItem>,
+    pub has_header: bool,
+    pub has_footer: bool,
+}
+
+/// Construct an empty APEv2 tag (version 2000).
+pub fn ApeTag.new() -> ApeTag {
+    ApeTag {
+        version: APEV2_VERSION,
+        items: Vec.new<ApeItem>(),
+        has_header: true,
+        has_footer: true,
+    }
+}
+
+/// Append a UTF-8 text item to `tag`.
+pub fn ApeTag.add_text(mut tag: ApeTag, key: str, value: str) {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(value.len())
+    let bs: [u8] = value
+    if bs.len() > 0u64 {
+        raw.push_bytes(bs)
+    }
+    tag.items.push(ApeItem { key: key.clone(), item_type: .Utf8, read_only: false, value: move raw })
+}
+
+/// Append a binary item to `tag`.
+pub fn ApeTag.add_binary(mut tag: ApeTag, key: str, move data: Vec<u8>) {
+    tag.items.push(ApeItem { key: key.clone(), item_type: .Binary, read_only: false, value: move data })
+}
+
+/// Look up the first item matching `key` (ASCII case-insensitive per APEv2 spec).
+pub fn ApeTag.get(tag: ApeTag, key: str) -> Option<view ApeItem> {
+    for i in 0u64..tag.items.len() {
+        if tag.items.get_view(i) is .Some(it) && std.text.eq_ignore_ascii_case(it.key, key) {
+            return .Some(it)
+        }
+    }
+    .None
+}
+
+/// Look up the first UTF-8 text item matching `key`.
+pub fn ApeTag.get_str(tag: ApeTag, key: str) -> Option<str> {
+    match tag.get(key) {
+        .Some(it) => it.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn ApeTag.title(tag: ApeTag) -> Option<str> { tag.get_str("Title") }
+pub fn ApeTag.artist(tag: ApeTag) -> Option<str> { tag.get_str("Artist") }
+pub fn ApeTag.album(tag: ApeTag) -> Option<str> { tag.get_str("Album") }
+pub fn ApeTag.album_artist(tag: ApeTag) -> Option<str> { tag.get_str("Album Artist") }
+pub fn ApeTag.year(tag: ApeTag) -> Option<str> { tag.get_str("Year") }
+pub fn ApeTag.genre(tag: ApeTag) -> Option<str> { tag.get_str("Genre") }
+pub fn ApeTag.comment(tag: ApeTag) -> Option<str> { tag.get_str("Comment") }
+pub fn ApeTag.composer(tag: ApeTag) -> Option<str> { tag.get_str("Composer") }
+
+pub fn ApeTag.track(tag: ApeTag) -> Option<u32> {
+    match tag.get_str("Track") {
+        .Some(s) => parse_slash_pair(s).0,
+        .None => .None,
+    }
+}
+
+pub fn ApeTag.total_tracks(tag: ApeTag) -> Option<u32> {
+    match tag.get_str("Track") {
+        .Some(s) => parse_slash_pair(s).1,
+        .None => .None,
+    }
+}
+
+@inline
+priv fn is_apetage_magic(data: [u8], at: u64) -> bool {
+    at <= data.len()
+        && data.len() - at >= 8u64
+        && data[at] == 0x41u8
+        && data[at + 1u64] == 0x50u8
+        && data[at + 2u64] == 0x45u8
+        && data[at + 3u64] == 0x54u8
+        && data[at + 4u64] == 0x41u8
+        && data[at + 5u64] == 0x47u8
+        && data[at + 6u64] == 0x45u8
+        && data[at + 7u64] == 0x58u8
+}
+
+/// Returns `true` if `data` contains an `APETAGEX` header at offset 0, footer at the end,
+/// or footer immediately preceding a trailing 128-byte ID3v1 `TAG`.
+pub fn has_apev2(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n < APEV2_PREAMBLE_SIZE {
+        return false
+    }
+    if is_apetage_magic(data, 0u64) {
+        return true
+    }
+    if is_apetage_magic(data, n - APEV2_PREAMBLE_SIZE) {
+        return true
+    }
+    if n >= ID3V1_TAG_SIZE + APEV2_PREAMBLE_SIZE && has_id3v1(data) {
+        if is_apetage_magic(data, n - ID3V1_TAG_SIZE - APEV2_PREAMBLE_SIZE) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_ape_key(key: [u8]) -> bool {
+    let n: u64 = key.len()
+    if n < 2u64 || n > 255u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = key[i]
+        if b < 0x20u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    // Forbidden APEv2 keys: "ID3", "TAG", "OggS", "MP+"
+    if n == 3u64 {
+        if (key[0u64] == 0x49u8 && key[1u64] == 0x44u8 && key[2u64] == 0x33u8)
+            || (key[0u64] == 0x54u8 && key[1u64] == 0x41u8 && key[2u64] == 0x47u8)
+            || (key[0u64] == 0x4du8 && key[1u64] == 0x50u8 && key[2u64] == 0x2bu8)
+        {
+            return false
+        }
+    } else if n == 4u64 {
+        if key[0u64] == 0x4fu8 && key[1u64] == 0x67u8 && key[2u64] == 0x67u8 && key[3u64] == 0x53u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an APEv2 tag from `data` (checking header at start, footer at end, or footer before ID3v1).
+pub fn parse_apev2(data: [u8]) -> ApeTag fails { TagError } {
+    parse_apev2_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse an APEv2 tag from `data` enforcing `limits`.
+pub fn parse_apev2_with_limits(data: [u8], limits: ParseLimits) -> ApeTag fails { TagError } {
+    let n: u64 = data.len()
+    if n < APEV2_PREAMBLE_SIZE {
+        fail .NoTag
+    }
+
+    // Locate preamble: prefer footer at end, then footer before ID3v1, then header at 0.
+    let preamble_off: u64 = 0u64
+    let is_header: bool = false
+    if is_apetage_magic(data, n - APEV2_PREAMBLE_SIZE) {
+        preamble_off = n - APEV2_PREAMBLE_SIZE
+        is_header = false
+    } else if n >= ID3V1_TAG_SIZE + APEV2_PREAMBLE_SIZE
+        && has_id3v1(data)
+        && is_apetage_magic(data, n - ID3V1_TAG_SIZE - APEV2_PREAMBLE_SIZE)
+    {
+        preamble_off = n - ID3V1_TAG_SIZE - APEV2_PREAMBLE_SIZE
+        is_header = false
+    } else if is_apetage_magic(data, 0u64) {
+        preamble_off = 0u64
+        is_header = true
+    } else {
+        fail .NoTag
+    }
+
+    let version: u32 = std.bytes.load_u32_le(data, preamble_off + 8u64)
+    if version != 1000u32 && version != 2000u32 {
+        fail .UnsupportedVersion { major: (version / 1000u32).to_u8(), minor: 0u8 }
+    }
+    // `tag_size` includes items + footer (32 bytes), excludes header (32 bytes).
+    let tag_size: u64 = std.bytes.load_u32_le(data, preamble_off + 12u64).to_u64()
+    let item_count: u64 = std.bytes.load_u32_le(data, preamble_off + 16u64).to_u64()
+    let flags: u32 = std.bytes.load_u32_le(data, preamble_off + 20u64)
+
+    if tag_size < APEV2_PREAMBLE_SIZE || tag_size > limits.max_tag_bytes {
+        fail .MalformedHeader { at: preamble_off }
+    }
+    if item_count > limits.max_items {
+        fail .LimitExceeded { limit: limits.max_items }
+    }
+
+    let has_header_flag: bool = (flags & 0x8000_0000u32) != 0u32
+    let has_footer_flag: bool = (flags & 0x4000_0000u32) == 0u32
+    let flag_is_header: bool = (flags & 0x2000_0000u32) != 0u32
+
+    let items_size: u64 = tag_size - APEV2_PREAMBLE_SIZE
+    let items_start: u64 = 0u64
+    let items_end: u64 = 0u64
+    if is_header || flag_is_header {
+        items_start = preamble_off + APEV2_PREAMBLE_SIZE
+        if items_size > n - items_start {
+            fail .Truncated { needed: items_start + items_size, available: n }
+        }
+        items_end = items_start + items_size
+    } else {
+        if items_size > preamble_off {
+            fail .Truncated { needed: items_size + APEV2_PREAMBLE_SIZE, available: n }
+        }
+        items_start = preamble_off - items_size
+        items_end = preamble_off
+    }
+
+    let items: Vec<ApeItem> = Vec.with_capacity<ApeItem>(item_count)
+    let pos: u64 = items_start
+    for _ in 0u64..item_count {
+        if items_end - pos < 9u64 {
+            fail .Truncated { needed: pos + 9u64, available: items_end }
+        }
+        let val_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        let item_flags: u32 = std.bytes.load_u32_le(data, pos + 4u64)
+        let key_start: u64 = pos + 8u64
+        let nul: u64 = std.bytes.find_byte(data, key_start, items_end, 0u8)
+        if nul >= items_end {
+            fail .MalformedFrame { at: pos }
+        }
+        let key_slice: [u8] = data[key_start..nul]
+        if !validate_ape_key(key_slice) {
+            fail .MalformedFrame { at: key_start }
+        }
+        let key: str = decode_utf8(key_slice)?
+        let val_start: u64 = nul + 1u64
+        if val_len > items_end - val_start {
+            fail .Truncated { needed: val_start + val_len, available: items_end }
+        }
+        let val_vec: Vec<u8> = Vec.with_capacity<u8>(val_len)
+        if val_len > 0u64 {
+            val_vec.push_bytes(data[val_start..(val_start + val_len)])
+        }
+        items.push(ApeItem {
+            key,
+            item_type: ape_item_type_from_flags(item_flags),
+            read_only: (item_flags & 1u32) != 0u32,
+            value: move val_vec,
+        })
+        pos = val_start + val_len
+    }
+
+    ApeTag {
+        version,
+        items: move items,
+        has_header: has_header_flag,
+        has_footer: has_footer_flag,
+    }
+}
+
+priv fn push_ape_preamble(mut out: std.bytes.Bytes, tag_size: u32, item_count: u32, flags: u32) {
+    out.push_str("APETAGEX")
+    out.push_u32_le(APEV2_VERSION)
+    out.push_u32_le(tag_size)
+    out.push_u32_le(item_count)
+    out.push_u32_le(flags)
+    out.push_u64_le(0u64) // 8 reserved zero bytes
+}
+
+/// Encode an [[ApeTag]] into APEv2 binary format (with footer, and optional header when `include_header` is true).
+pub fn encode_apev2(tag: ApeTag, include_header: bool) -> Vec<u8> fails { TagError } {
+    if tag.items.len() > 0xffff_ffffu64 {
+        fail .InvalidInput
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..tag.items.len() {
+        if tag.items.get_view(i) is .Some(it) {
+            let kb: [u8] = it.key
+            if !validate_ape_key(kb) || it.value.len() > 0xffff_ffffu64 {
+                fail .InvalidInput
+            }
+            let item_flags: u32 = ape_item_type_to_bits(it.item_type) | (if it.read_only { 1u32 } else { 0u32 })
+            body.push_u32_le(it.value.len().to_u32())
+            body.push_u32_le(item_flags)
+            body.push_bytes(kb)
+            body.push_byte(0u8)
+            body.push_bytes(it.value.view_of())
+        }
+    }
+    let tag_size: u64 = body.len() + APEV2_PREAMBLE_SIZE
+    if tag_size > 0xffff_ffffu64 {
+        fail .InvalidInput
+    }
+    let item_count: u32 = tag.items.len().to_u32()
+    let header_bit: u32 = if include_header { 0x8000_0000u32 } else { 0u32 }
+    let out_cap: u64 = (if include_header { APEV2_PREAMBLE_SIZE } else { 0u64 }) + tag_size
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out_cap)
+    if include_header {
+        push_ape_preamble(mut out, tag_size.to_u32(), item_count, header_bit | 0x2000_0000u32)
+    }
+    out.push_bytes(body.view_of())
+    push_ape_preamble(mut out, tag_size.to_u32(), item_count, header_bit)
+    out.into_vec()
+}

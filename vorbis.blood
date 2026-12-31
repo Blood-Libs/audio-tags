@@ -1,0 +1,787 @@
+/// Vorbis Comments, FLAC metadata blocks (STREAMINFO, VORBIS_COMMENT, PICTURE, SEEKTABLE, CUESHEET, PADDING),
+/// and Ogg Opus (`OpusTags`) / Ogg Vorbis (`\x03vorbis`) header parsers and encoders.
+namespace audio_tags
+
+/// A single `KEY=VALUE` entry in a Vorbis Comment block.
+@derive(Eq, Show)
+pub struct VorbisField {
+    pub key: str,
+    pub value: str,
+}
+
+/// Decoded Vorbis Comment metadata block (shared by FLAC, Ogg Vorbis, and Ogg Opus).
+@derive(Eq, Show)
+pub struct VorbisComment {
+    pub vendor: str,
+    pub fields: Vec<VorbisField>,
+}
+
+/// Construct an empty [[VorbisComment]] with a vendor string.
+pub fn VorbisComment.new(vendor: str) -> VorbisComment {
+    VorbisComment { vendor: vendor.clone(), fields: Vec.new<VorbisField>() }
+}
+
+/// Append a `key=value` entry to `vc`.
+pub fn VorbisComment.add(mut vc: VorbisComment, key: str, value: str) {
+    vc.fields.push(VorbisField { key: key.clone(), value: value.clone() })
+}
+
+/// Return the first value matching `key` (ASCII case-insensitive per Xiph Vorbis spec).
+pub fn VorbisComment.get(vc: VorbisComment, key: str) -> Option<str> {
+    for i in 0u64..vc.fields.len() {
+        if vc.fields.get_view(i) is .Some(f) && std.text.eq_ignore_ascii_case(f.key, key) {
+            return .Some(f.value.clone())
+        }
+    }
+    .None
+}
+
+/// Return all values matching `key` (ASCII case-insensitive).
+pub fn VorbisComment.get_all(vc: VorbisComment, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..vc.fields.len() {
+        if vc.fields.get_view(i) is .Some(f) && std.text.eq_ignore_ascii_case(f.key, key) {
+            out.push(f.value.clone())
+        }
+    }
+    out
+}
+
+pub fn VorbisComment.title(vc: VorbisComment) -> Option<str> { vc.get("TITLE") }
+pub fn VorbisComment.artist(vc: VorbisComment) -> Option<str> { vc.get("ARTIST") }
+pub fn VorbisComment.album(vc: VorbisComment) -> Option<str> { vc.get("ALBUM") }
+pub fn VorbisComment.album_artist(vc: VorbisComment) -> Option<str> { vc.get("ALBUMARTIST") }
+pub fn VorbisComment.date(vc: VorbisComment) -> Option<str> { vc.get("DATE") }
+pub fn VorbisComment.genre(vc: VorbisComment) -> Option<str> { vc.get("GENRE") }
+pub fn VorbisComment.composer(vc: VorbisComment) -> Option<str> { vc.get("COMPOSER") }
+
+pub fn VorbisComment.comment(vc: VorbisComment) -> Option<str> {
+    match vc.get("COMMENT") {
+        .Some(c) => .Some(c),
+        .None => vc.get("DESCRIPTION"),
+    }
+}
+
+pub fn VorbisComment.track_number(vc: VorbisComment) -> Option<u32> {
+    match vc.get("TRACKNUMBER") {
+        .Some(s) => parse_slash_pair(s).0,
+        .None => .None,
+    }
+}
+
+pub fn VorbisComment.track_total(vc: VorbisComment) -> Option<u32> {
+    if vc.get("TRACKTOTAL") is .Some(s) {
+        if parse_unsigned_u32(s) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if vc.get("TOTALTRACKS") is .Some(s) {
+        if parse_unsigned_u32(s) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    match vc.get("TRACKNUMBER") {
+        .Some(s) => parse_slash_pair(s).1,
+        .None => .None,
+    }
+}
+
+pub fn VorbisComment.disc_number(vc: VorbisComment) -> Option<u32> {
+    match vc.get("DISCNUMBER") {
+        .Some(s) => parse_slash_pair(s).0,
+        .None => .None,
+    }
+}
+
+pub fn VorbisComment.disc_total(vc: VorbisComment) -> Option<u32> {
+    if vc.get("DISCTOTAL") is .Some(s) {
+        if parse_unsigned_u32(s) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if vc.get("TOTALDISCS") is .Some(s) {
+        if parse_unsigned_u32(s) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    match vc.get("DISCNUMBER") {
+        .Some(s) => parse_slash_pair(s).1,
+        .None => .None,
+    }
+}
+
+pub fn VorbisComment.bpm(vc: VorbisComment) -> Option<u32> {
+    match vc.get("BPM") {
+        .Some(s) => parse_unsigned_u32(s),
+        .None => .None,
+    }
+}
+
+/// Parse a raw Vorbis Comment payload (little-endian vendor length + vendor + count + `KEY=VALUE` entries).
+pub fn parse_vorbis_comment(data: [u8]) -> VorbisComment fails { TagError } {
+    parse_vorbis_comment_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse a raw Vorbis Comment payload enforcing `limits`.
+pub fn parse_vorbis_comment_with_limits(data: [u8], limits: ParseLimits) -> VorbisComment fails { TagError } {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        fail .Truncated { needed: 8u64, available: n }
+    }
+    let vendor_len: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if vendor_len > n - 4u64 {
+        fail .Truncated { needed: 4u64 + vendor_len, available: n }
+    }
+    let vendor: str = decode_utf8(data[4u64..(4u64 + vendor_len)])?
+    let pos: u64 = 4u64 + vendor_len
+    if n - pos < 4u64 {
+        fail .Truncated { needed: pos + 4u64, available: n }
+    }
+    let count: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+    pos = pos + 4u64
+    if count > limits.max_items {
+        fail .LimitExceeded { limit: limits.max_items }
+    }
+    let fields: Vec<VorbisField> = Vec.with_capacity<VorbisField>(count)
+    for _ in 0u64..count {
+        if n - pos < 4u64 {
+            fail .Truncated { needed: pos + 4u64, available: n }
+        }
+        let item_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos = pos + 4u64
+        if item_len > n - pos {
+            fail .Truncated { needed: pos + item_len, available: n }
+        }
+        let item: [u8] = data[pos..(pos + item_len)]
+        pos = pos + item_len
+        let eq: u64 = std.bytes.find_byte(item, 0u64, item_len, 0x3du8)
+        if eq == 0u64 || eq >= item_len {
+            fail .MalformedFrame { at: pos - item_len }
+        }
+        // Per Xiph spec, field names are printable ASCII 0x20..=0x7D excluding '=' (0x3D).
+        for k in 0u64..eq {
+            let ch: u8 = item[k]
+            if ch < 0x20u8 || ch > 0x7du8 {
+                fail .MalformedFrame { at: pos - item_len + k }
+            }
+        }
+        let key: str = decode_utf8(item[0u64..eq])?
+        let value: str = decode_utf8(item[(eq + 1u64)..item_len])?
+        fields.push(VorbisField { key, value })
+    }
+    VorbisComment { vendor, fields: move fields }
+}
+
+/// Encode a [[VorbisComment]] block (`framing_bit = true` for Ogg Vorbis `\x03vorbis`, `false` for FLAC / OpusTags).
+pub fn encode_vorbis_comment(vc: VorbisComment, framing_bit: bool) -> Vec<u8> fails { TagError } {
+    if vc.vendor.len() > 0xffff_ffffu64 || vc.fields.len() > 0xffff_ffffu64 {
+        fail .InvalidInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + vc.vendor.len() + vc.fields.len() * 24u64)
+    out.push_u32_le(vc.vendor.len().to_u32())
+    out.push_str(vc.vendor)
+    out.push_u32_le(vc.fields.len().to_u32())
+    for i in 0u64..vc.fields.len() {
+        if vc.fields.get_view(i) is .Some(f) {
+            if f.key.is_empty() {
+                fail .InvalidInput
+            }
+            let entry_len: u64 = f.key.len() + 1u64 + f.value.len()
+            if entry_len > 0xffff_ffffu64 {
+                fail .InvalidInput
+            }
+            out.push_u32_le(entry_len.to_u32())
+            out.push_str(f.key)
+            out.push_byte(0x3du8)
+            out.push_str(f.value)
+        }
+    }
+    if framing_bit {
+        out.push_byte(1u8)
+    }
+    out.into_vec()
+}
+
+// --- FLAC Metadata Blocks ---
+
+/// Parsed FLAC `METADATA_BLOCK_STREAMINFO` (block type 0, 34 bytes).
+@derive(Copy, Eq, Show)
+pub struct FlacStreamInfo {
+    pub min_block_size: u16,
+    pub max_block_size: u16,
+    pub min_frame_size: u32,
+    pub max_frame_size: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    pub total_samples: u64,
+    pub md5: [u8; 16],
+}
+
+/// Parsed FLAC `METADATA_BLOCK_PICTURE` (block type 6).
+@derive(Eq, Show)
+pub struct FlacPicture {
+    pub picture_type: PictureType,
+    pub mime_type: str,
+    pub description: str,
+    pub width: u32,
+    pub height: u32,
+    pub color_depth: u32,
+    pub indexed_colors: u32,
+    pub data: Vec<u8>,
+}
+
+/// Aggregated metadata parsed from a FLAC (`fLaC`) stream header.
+@derive(Eq, Show)
+pub struct FlacMetadata {
+    pub stream_info: Option<FlacStreamInfo>,
+    pub vorbis_comment: Option<VorbisComment>,
+    pub pictures: Vec<FlacPicture>,
+    pub block_count: u64,
+    pub has_seektable: bool,
+    pub has_cuesheet: bool,
+    pub padding_bytes: u64,
+}
+
+/// Returns `true` if `data` starts with the 4-byte `fLaC` magic header.
+@inline
+pub fn has_flac(data: [u8]) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == 0x66u8
+        && data[1u64] == 0x4cu8
+        && data[2u64] == 0x61u8
+        && data[3u64] == 0x43u8
+}
+
+priv fn parse_flac_streaminfo(block: [u8], at: u64) -> FlacStreamInfo fails { TagError } {
+    if block.len() != 34u64 {
+        fail .MalformedFrame { at }
+    }
+    let min_block_size: u16 = std.bytes.load_u16_be(block, 0u64)
+    let max_block_size: u16 = std.bytes.load_u16_be(block, 2u64)
+    let min_frame_size: u32 = std.bytes.load_u24_be(block, 4u64)
+    let max_frame_size: u32 = std.bytes.load_u24_be(block, 7u64)
+    // Bytes 10..18: 20 bits sample_rate | 3 bits (channels-1) | 5 bits (bps-1) | 36 bits total_samples
+    let hi64: u64 = std.bytes.load_u64_be(block, 10u64)
+    let sample_rate: u32 = ((hi64 >> 44u64) & 0x000f_ffffu64).to_u32()
+    let channels: u8 = (((hi64 >> 41u64) & 0x7u64) + 1u64).to_u8()
+    let bits_per_sample: u8 = (((hi64 >> 36u64) & 0x1fu64) + 1u64).to_u8()
+    let total_samples: u64 = hi64 & 0x0000_000f_ffff_ffffu64
+    let md5: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        md5[i] = block[18u64 + i]
+    }
+    FlacStreamInfo {
+        min_block_size,
+        max_block_size,
+        min_frame_size,
+        max_frame_size,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        total_samples,
+        md5,
+    }
+}
+
+/// Parse a standalone FLAC `METADATA_BLOCK_PICTURE` payload (also used in base64 Ogg `METADATA_BLOCK_PICTURE`).
+pub fn parse_flac_picture(block: [u8], limits: ParseLimits) -> FlacPicture fails { TagError } {
+    let n: u64 = block.len()
+    if n < 32u64 {
+        fail .Truncated { needed: 32u64, available: n }
+    }
+    let pt_raw: u32 = std.bytes.load_u32_be(block, 0u64)
+    let picture_type: PictureType = if pt_raw <= 255u32 {
+        PictureType.from_u8(pt_raw.to_u8())
+    } else {
+        .Undefined(255u8)
+    }
+    let mime_len: u64 = std.bytes.load_u32_be(block, 4u64).to_u64()
+    let pos: u64 = 8u64
+    if mime_len > n - pos {
+        fail .Truncated { needed: pos + mime_len, available: n }
+    }
+    let mime_type: str = decode_utf8(block[pos..(pos + mime_len)])?
+    pos = pos + mime_len
+    if n - pos < 4u64 {
+        fail .Truncated { needed: pos + 4u64, available: n }
+    }
+    let desc_len: u64 = std.bytes.load_u32_be(block, pos).to_u64()
+    pos = pos + 4u64
+    if desc_len > n - pos {
+        fail .Truncated { needed: pos + desc_len, available: n }
+    }
+    let description: str = decode_utf8(block[pos..(pos + desc_len)])?
+    pos = pos + desc_len
+    if n - pos < 20u64 {
+        fail .Truncated { needed: pos + 20u64, available: n }
+    }
+    let width: u32 = std.bytes.load_u32_be(block, pos)
+    let height: u32 = std.bytes.load_u32_be(block, pos + 4u64)
+    let color_depth: u32 = std.bytes.load_u32_be(block, pos + 8u64)
+    let indexed_colors: u32 = std.bytes.load_u32_be(block, pos + 12u64)
+    let data_len: u64 = std.bytes.load_u32_be(block, pos + 16u64).to_u64()
+    pos = pos + 20u64
+    if data_len > limits.max_picture_bytes {
+        fail .LimitExceeded { limit: limits.max_picture_bytes }
+    }
+    if data_len > n - pos {
+        fail .Truncated { needed: pos + data_len, available: n }
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(data_len)
+    if data_len > 0u64 {
+        data.push_bytes(block[pos..(pos + data_len)])
+    }
+    FlacPicture {
+        picture_type,
+        mime_type,
+        description,
+        width,
+        height,
+        color_depth,
+        indexed_colors,
+        data: move data,
+    }
+}
+
+/// Parse FLAC (`fLaC`) metadata blocks (`STREAMINFO`, `PADDING`, `SEEKTABLE`, `VORBIS_COMMENT`, `CUESHEET`, `PICTURE`).
+pub fn parse_flac(data: [u8]) -> FlacMetadata fails { TagError } {
+    parse_flac_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse FLAC metadata blocks enforcing `limits`.
+pub fn parse_flac_with_limits(data: [u8], limits: ParseLimits) -> FlacMetadata fails { TagError } {
+    let n: u64 = data.len()
+    if !has_flac(data) {
+        fail .InvalidMagic
+    }
+    let pos: u64 = 4u64
+    let stream_info: Option<FlacStreamInfo> = .None
+    let vorbis_comment: Option<VorbisComment> = .None
+    let pictures: Vec<FlacPicture> = Vec.new<FlacPicture>()
+    let block_count: u64 = 0u64
+    let has_seektable: bool = false
+    let has_cuesheet: bool = false
+    let padding_bytes: u64 = 0u64
+
+    let done: bool = false
+    while !done {
+        if n - pos < 4u64 {
+            fail .Truncated { needed: pos + 4u64, available: n }
+        }
+        if block_count >= limits.max_items {
+            fail .LimitExceeded { limit: limits.max_items }
+        }
+        let header_b: u8 = data[pos]
+        let is_last: bool = (header_b & 0x80u8) != 0u8
+        let block_type: u8 = header_b & 0x7fu8
+        if block_type == 127u8 {
+            fail .MalformedHeader { at: pos }
+        }
+        let block_len: u64 = std.bytes.load_u24_be(data, pos + 1u64).to_u64()
+        let block_start: u64 = pos + 4u64
+        if block_len > n - block_start {
+            fail .Truncated { needed: block_start + block_len, available: n }
+        }
+        let block: [u8] = data[block_start..(block_start + block_len)]
+        match block_type {
+            0u8 => {
+                stream_info = .Some(parse_flac_streaminfo(block, pos)?)
+            },
+            1u8 => {
+                padding_bytes = padding_bytes + block_len
+            },
+            3u8 => {
+                has_seektable = true
+            },
+            4u8 => {
+                vorbis_comment = .Some(parse_vorbis_comment_with_limits(block, limits)?)
+            },
+            5u8 => {
+                has_cuesheet = true
+            },
+            6u8 => {
+                pictures.push(parse_flac_picture(block, limits)?)
+            },
+            _ => (),
+        }
+        block_count = block_count + 1u64
+        pos = block_start + block_len
+        done = is_last
+    }
+
+    FlacMetadata {
+        stream_info,
+        vorbis_comment: move vorbis_comment,
+        pictures: move pictures,
+        block_count,
+        has_seektable,
+        has_cuesheet,
+        padding_bytes,
+    }
+}
+
+/// Encode a FLAC `METADATA_BLOCK_PICTURE` payload.
+pub fn encode_flac_picture(p: FlacPicture) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + p.mime_type.len() + p.description.len() + p.data.len())
+    out.push_u32_be(p.picture_type.to_u8().to_u32())
+    out.push_u32_be(p.mime_type.len().to_u32())
+    out.push_str(p.mime_type)
+    out.push_u32_be(p.description.len().to_u32())
+    out.push_str(p.description)
+    out.push_u32_be(p.width)
+    out.push_u32_be(p.height)
+    out.push_u32_be(p.color_depth)
+    out.push_u32_be(p.indexed_colors)
+    out.push_u32_be(p.data.len().to_u32())
+    out.push_bytes(p.data.view_of())
+    out.into_vec()
+}
+
+/// Encode a minimal `fLaC` metadata stream (`STREAMINFO`, optional `VORBIS_COMMENT`, and `PICTURE` blocks).
+pub fn encode_flac_metadata(meta: FlacMetadata) -> Vec<u8> fails { TagError } {
+    let blocks_type: Vec<u8> = Vec.new<u8>()
+    let blocks_data: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    if meta.stream_info is .Some(si) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64)
+        b.push_u16_be(si.min_block_size)
+        b.push_u16_be(si.max_block_size)
+        b.push_u24_be(si.min_frame_size)
+        b.push_u24_be(si.max_frame_size)
+        let packed: u64 = ((si.sample_rate.to_u64() & 0x000f_ffffu64) << 44u64)
+            | (((if si.channels > 0u8 { si.channels - 1u8 } else { 0u8 }).to_u64() & 0x7u64) << 41u64)
+            | (((if si.bits_per_sample > 0u8 { si.bits_per_sample - 1u8 } else { 0u8 }).to_u64() & 0x1fu64) << 36u64)
+            | (si.total_samples & 0x0000_000f_ffff_ffffu64)
+        b.push_u64_be(packed)
+        for i in 0u64..16u64 {
+            b.push_byte(si.md5[i])
+        }
+        blocks_type.push(0u8)
+        blocks_data.push(b.into_vec())
+    }
+
+    if meta.vorbis_comment is .Some(vc) {
+        let vc_bytes: Vec<u8> = encode_vorbis_comment(vc, false)?
+        blocks_type.push(4u8)
+        blocks_data.push(move vc_bytes)
+    }
+
+    for i in 0u64..meta.pictures.len() {
+        if meta.pictures.get_view(i) is .Some(pic) {
+            let pb: Vec<u8> = encode_flac_picture(pic)
+            blocks_type.push(6u8)
+            blocks_data.push(move pb)
+        }
+    }
+
+    if meta.padding_bytes > 0u64 {
+        if meta.padding_bytes > 0x00ff_ffffu64 {
+            fail .InvalidInput
+        }
+        blocks_type.push(1u8)
+        blocks_data.push(Vec.filled<u8>(meta.padding_bytes, 0u8))
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("fLaC")
+    let total: u64 = blocks_type.len()
+    for i in 0u64..total {
+        if blocks_data.get_view(i) is .Some(bd) {
+            if bd.len() > 0x00ff_ffffu64 {
+                fail .InvalidInput
+            }
+            let bt: u8 = blocks_type[i] | (if i + 1u64 == total { 0x80u8 } else { 0u8 })
+            out.push_byte(bt)
+            out.push_u24_be(bd.len().to_u32())
+            out.push_bytes(bd.view_of())
+        }
+    }
+    out.into_vec()
+}
+
+// --- Ogg Container (Ogg Opus & Ogg Vorbis) ---
+
+/// Codec identified in the Ogg BOS identification packet.
+@derive(Copy, Eq, Show)
+pub enum OggCodec {
+    Opus,
+    Vorbis,
+}
+
+/// Decoded Ogg Opus (`OpusHead` + `OpusTags`) or Ogg Vorbis (`\x01vorbis` + `\x03vorbis`) metadata.
+@derive(Eq, Show)
+pub struct OggMetadata {
+    pub codec: OggCodec,
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub pre_skip: u16,
+    pub comment: VorbisComment,
+}
+
+/// Returns `true` if `data` starts with the 4-byte `OggS` page capture pattern.
+@inline
+pub fn has_ogg(data: [u8]) -> bool {
+    data.len() >= 27u64
+        && data[0u64] == 0x4fu8
+        && data[1u64] == 0x67u8
+        && data[2u64] == 0x67u8
+        && data[3u64] == 0x53u8
+}
+
+/// Parse Ogg Opus (`OpusHead`/`OpusTags`) or Ogg Vorbis (`\x01vorbis`/`\x03vorbis`) header packets,
+/// supporting packets spanning multiple Ogg pages.
+pub fn parse_ogg_tags(data: [u8]) -> OggMetadata fails { TagError } {
+    parse_ogg_tags_with_limits(data, ParseLimits.default())?
+}
+
+/// Parse Ogg Opus / Ogg Vorbis header packets enforcing `limits`.
+pub fn parse_ogg_tags_with_limits(data: [u8], limits: ParseLimits) -> OggMetadata fails { TagError } {
+    let n: u64 = data.len()
+    if !has_ogg(data) {
+        fail .InvalidMagic
+    }
+
+    // Collect the first two complete logical packets of the primary BOS stream.
+    let pos: u64 = 0u64
+    let pages: u64 = 0u64
+    let primary_serial: u32 = 0u32
+    let have_serial: bool = false
+    let pkt_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let packets: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(2u64)
+
+    while pos < n && packets.len() < 2u64 {
+        if pages >= limits.max_ogg_pages {
+            fail .LimitExceeded { limit: limits.max_ogg_pages }
+        }
+        if n - pos < 27u64 {
+            fail .Truncated { needed: pos + 27u64, available: n }
+        }
+        if data[pos] != 0x4fu8
+            || data[pos + 1u64] != 0x67u8
+            || data[pos + 2u64] != 0x67u8
+            || data[pos + 3u64] != 0x53u8
+        {
+            fail .MalformedHeader { at: pos }
+        }
+        if data[pos + 4u64] != 0u8 {
+            fail .UnsupportedVersion { major: data[pos + 4u64], minor: 0u8 }
+        }
+        let serial: u32 = std.bytes.load_u32_le(data, pos + 14u64)
+        let seg_count: u64 = data[pos + 26u64].to_u64()
+        let seg_table_start: u64 = pos + 27u64
+        if seg_count > n - seg_table_start {
+            fail .Truncated { needed: seg_table_start + seg_count, available: n }
+        }
+        let body_start: u64 = seg_table_start + seg_count
+        let body_len: u64 = 0u64
+        for s in 0u64..seg_count {
+            body_len = body_len + data[seg_table_start + s].to_u64()
+        }
+        if body_len > n - body_start {
+            fail .Truncated { needed: body_start + body_len, available: n }
+        }
+
+        if !have_serial {
+            primary_serial = serial
+            have_serial = true
+        }
+        if serial == primary_serial {
+            let seg_off: u64 = body_start
+            for s in 0u64..seg_count {
+                let lace: u64 = data[seg_table_start + s].to_u64()
+                if pkt_buf.len() + lace > limits.max_tag_bytes {
+                    fail .LimitExceeded { limit: limits.max_tag_bytes }
+                }
+                if lace > 0u64 {
+                    pkt_buf.push_bytes(data[seg_off..(seg_off + lace)])
+                    seg_off = seg_off + lace
+                }
+                if lace < 255u64 {
+                    let done_pkt: std.bytes.Bytes = std.mem.replace(mut pkt_buf, std.bytes.Bytes.with_capacity(128u64))
+                    packets.push(done_pkt.into_vec())
+                    if packets.len() >= 2u64 {
+                        break
+                    }
+                }
+            }
+        }
+        pos = body_start + body_len
+        pages = pages + 1u64
+    }
+
+    if packets.len() < 2u64 {
+        fail .NoTag
+    }
+    let .Some(id_pkt) = packets.get_view(0u64) else { fail .NoTag }
+    let .Some(comm_pkt) = packets.get_view(1u64) else { fail .NoTag }
+    let id_bs: [u8] = id_pkt.view_of()
+    let cm_bs: [u8] = comm_pkt.view_of()
+
+    // Case 1: Ogg Opus ("OpusHead" >= 19 bytes, "OpusTags" >= 16 bytes)
+    if id_bs.len() >= 19u64
+        && id_bs[0u64] == 0x4fu8 && id_bs[1u64] == 0x70u8 && id_bs[2u64] == 0x75u8 && id_bs[3u64] == 0x73u8
+        && id_bs[4u64] == 0x48u8 && id_bs[5u64] == 0x65u8 && id_bs[6u64] == 0x61u8 && id_bs[7u64] == 0x64u8
+    {
+        if cm_bs.len() < 16u64
+            || cm_bs[0u64] != 0x4fu8 || cm_bs[1u64] != 0x70u8 || cm_bs[2u64] != 0x75u8 || cm_bs[3u64] != 0x73u8
+            || cm_bs[4u64] != 0x54u8 || cm_bs[5u64] != 0x61u8 || cm_bs[6u64] != 0x67u8 || cm_bs[7u64] != 0x73u8
+        {
+            fail .MalformedFrame { at: 0u64 }
+        }
+        let channels: u8 = id_bs[9u64]
+        let pre_skip: u16 = std.bytes.load_u16_le(id_bs, 10u64)
+        let sample_rate: u32 = std.bytes.load_u32_le(id_bs, 12u64)
+        let comment: VorbisComment = parse_vorbis_comment_with_limits(cm_bs[8u64..cm_bs.len()], limits)?
+        return OggMetadata {
+            codec: .Opus,
+            channels,
+            sample_rate,
+            pre_skip,
+            comment: move comment,
+        }
+    }
+
+    // Case 2: Ogg Vorbis ("\x01vorbis" >= 30 bytes, "\x03vorbis" >= 15 bytes)
+    if id_bs.len() >= 30u64
+        && id_bs[0u64] == 1u8 && id_bs[1u64] == 0x76u8 && id_bs[2u64] == 0x6fu8 && id_bs[3u64] == 0x72u8
+        && id_bs[4u64] == 0x62u8 && id_bs[5u64] == 0x69u8 && id_bs[6u64] == 0x73u8
+    {
+        if cm_bs.len() < 15u64
+            || cm_bs[0u64] != 3u8 || cm_bs[1u64] != 0x76u8 || cm_bs[2u64] != 0x6fu8 || cm_bs[3u64] != 0x72u8
+            || cm_bs[4u64] != 0x62u8 || cm_bs[5u64] != 0x69u8 || cm_bs[6u64] != 0x73u8
+        {
+            fail .MalformedFrame { at: 0u64 }
+        }
+        let channels: u8 = id_bs[11u64]
+        let sample_rate: u32 = std.bytes.load_u32_le(id_bs, 12u64)
+        let comment: VorbisComment = parse_vorbis_comment_with_limits(cm_bs[7u64..cm_bs.len()], limits)?
+        return OggMetadata {
+            codec: .Vorbis,
+            channels,
+            sample_rate,
+            pre_skip: 0u16,
+            comment: move comment,
+        }
+    }
+
+    fail .UnsupportedFeature { code: 0u8 }
+}
+
+/// Compute Ogg CRC-32 (polynomial `0x04C11DB7`, MSB-first, init 0, no final XOR).
+@overflow(wrap)
+priv fn ogg_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    for i in 0u64..data.len() {
+        crc = crc ^ (data[i].to_u32() << 24u32)
+        for _ in 0u64..8u64 {
+            if (crc & 0x8000_0000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04c1_1db7u32
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}
+
+/// Append one or more Ogg pages encoding a single logical packet `pkt`.
+priv fn push_ogg_packet_pages(
+    mut out: std.bytes.Bytes,
+    pkt: [u8],
+    header_type_first: u8,
+    serial: u32,
+    mut seq_no: u32,
+) {
+    let n: u64 = pkt.len()
+    let off: u64 = 0u64
+    let first: bool = true
+    let finished: bool = false
+    while !finished {
+        // Max 255 segments per page; reserve last segment for terminator if it fits.
+        let segs: Vec<u8> = Vec.with_capacity<u8>(255u64)
+        let page_start_off: u64 = off
+        while segs.len() < 255u64 {
+            let rem: u64 = n - off
+            if rem >= 255u64 {
+                segs.push(255u8)
+                off = off + 255u64
+            } else {
+                segs.push(rem.to_u8())
+                off = n
+                finished = true
+                break
+            }
+        }
+        let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(27u64 + segs.len() + (off - page_start_off))
+        page.push_str("OggS")
+        page.push_byte(0u8)
+        let htype: u8 = if first { header_type_first } else { 1u8 }
+        page.push_byte(htype)
+        page.push_u64_le(0u64) // granule position 0 for header packets
+        page.push_u32_le(serial)
+        page.push_u32_le(seq_no)
+        page.push_u32_le(0u32) // CRC placeholder at offset 22
+        page.push_byte(segs.len().to_u8())
+        page.push_bytes(segs.view_of())
+        if off > page_start_off {
+            page.push_bytes(pkt[page_start_off..off])
+        }
+        let crc: u32 = ogg_crc32(page.view_of())
+        let mut_crc: [u8] = page.slice_mut(22u64, 26u64)
+        std.bytes.store_u32_le_slice(mut mut_crc, 0u64, crc)
+        out.push_bytes(page.view_of())
+        seq_no = seq_no + 1u32
+        first = false
+    }
+}
+
+/// Encode Ogg Opus BOS (`OpusHead`) + comment (`OpusTags`) header pages.
+pub fn encode_ogg_opus_headers(channels: u8, sample_rate: u32, pre_skip: u16, vc: VorbisComment) -> Vec<u8> fails { TagError } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(19u64)
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(channels)
+    head.push_u16_le(pre_skip)
+    head.push_u32_le(sample_rate)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+
+    let vc_raw: Vec<u8> = encode_vorbis_comment(vc, false)?
+    let tags: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + vc_raw.len())
+    tags.push_str("OpusTags")
+    tags.push_bytes(vc_raw.view_of())
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + tags.len())
+    let seq: u32 = 0u32
+    push_ogg_packet_pages(mut out, head.view_of(), 2u8, 0x1122_3344u32, mut seq)
+    push_ogg_packet_pages(mut out, tags.view_of(), 0u8, 0x1122_3344u32, mut seq)
+    out.into_vec()
+}
+
+/// Encode Ogg Vorbis BOS (`\x01vorbis`) + comment (`\x03vorbis`) header pages.
+pub fn encode_ogg_vorbis_headers(channels: u8, sample_rate: u32, vc: VorbisComment) -> Vec<u8> fails { TagError } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(30u64)
+    head.push_byte(1u8)
+    head.push_str("vorbis")
+    head.push_u32_le(0u32)
+    head.push_byte(channels)
+    head.push_u32_le(sample_rate)
+    head.push_u32_le(0u32)
+    head.push_u32_le(128000u32)
+    head.push_u32_le(0u32)
+    head.push_byte(0xb8u8)
+    head.push_byte(1u8)
+
+    let vc_raw: Vec<u8> = encode_vorbis_comment(vc, true)?
+    let tags: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64 + vc_raw.len())
+    tags.push_byte(3u8)
+    tags.push_str("vorbis")
+    tags.push_bytes(vc_raw.view_of())
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + tags.len())
+    let seq: u32 = 0u32
+    push_ogg_packet_pages(mut out, head.view_of(), 2u8, 0x5566_7788u32, mut seq)
+    push_ogg_packet_pages(mut out, tags.view_of(), 0u8, 0x5566_7788u32, mut seq)
+    out.into_vec()
+}
