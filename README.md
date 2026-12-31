@@ -1,5 +1,9 @@
 # `audio_tags` (`Blood-Libs/audio-tags`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/audio-tags@v0.1.0 --name audio_tags` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) zero-copy parser and encoder for audio file metadata across **ID3v1/v1.1/v1+**, **ID3v2.2/v2.3/v2.4**, **Vorbis Comments**, **FLAC metadata blocks**, **Ogg Opus & Ogg Vorbis**, **MP4/M4A iTunes `ilst` atoms**, and **APEv2**.
 
 - **100% Pure & Freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), operates purely over `[u8]` slices with no disk or network I/O.
@@ -92,6 +96,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `id3` 1.16.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`13871704256716642612`), ABBA interleaving, and `5×` liveness gates. Full harness and all 116 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 111-audio-tags Benchmark Workload (ID3v2.3 & ID3v2.4 Audio Metadata Parsing Across All Encodings & Frame Types)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.245 ms/call | 0.712 ms/call | **Blood 2.91× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1848 KiB | 2488 KiB | -26% |
+| **Native ELF binary** (stripped release) | 191.1 KiB | 508.0 KiB | -62% |
+| **Release build time** (cold) | 2.1s | 6.4s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.355 ms/call | 0.859 ms/call | **Blood 2.42× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 61.8 KiB / **22.0 KiB** | 230.4 KiB / 72.9 KiB | -70% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 41.7 KiB / **18.7 KiB** | 164.9 KiB / 55.6 KiB | -66% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.49s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.91× faster natively** (`0.245 ms` vs `0.712 ms`) and **Blood is 2.42× faster in WASM32** (-66% `Oz` gz), with `0 unsafe`, `caps: []`, -62% native ELF, and -26% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
