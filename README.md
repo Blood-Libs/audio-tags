@@ -1,8 +1,18 @@
 # `audio_tags` (`Blood-Libs/audio-tags`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/audio-tags@v0.1.0 --name audio_tags` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/audio-tags/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/audio-tags/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/audio-tags@v0.1.0 --name audio_tags`
+> **Docs & Benchmarks:** [blood-libs.github.io/audio-tags/](https://blood-libs.github.io/audio-tags/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.245 ms | 0.712 ms | **Blood 2.91× faster** |
+| WASM32 `Oz` gz | 18.7 KiB | 55.6 KiB | -66% |
+| Native ELF / RSS | 191.1 KiB / 1848 KiB | 508.0 KiB / 2488 KiB | -62% ELF |
+| LLVM Tests | 26/26 passed (1.49s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) zero-copy parser and encoder for audio file metadata across **ID3v1/v1.1/v1+**, **ID3v2.2/v2.3/v2.4**, **Vorbis Comments**, **FLAC metadata blocks**, **Ogg Opus & Ogg Vorbis**, **MP4/M4A iTunes `ilst` atoms**, and **APEv2**.
 
